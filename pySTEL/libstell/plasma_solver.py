@@ -377,7 +377,7 @@ class PLASMA_SOLVER:
         cte_source=None, time_dependent_factor=None, lambda_function_2D=None,
         max_injected_particles_per_sec=None, time_dependent_electron_dens_axis=None, time_dependent_fusion_power=None, time_dependent_DT_temp_axis=None,
         pellet_size_mm=None, pellet_vel_ms=None, pellet_freq_Hz=None, pellet_LtoD=1.0, pellet_mass_amu = 2.014, pellet_density_kgm3 = 201.0,
-        pidK=1.0,pidI=1.0E10,pidD=0.0,noise_level=0.0):
+        pidK=1.0,pidI=1.0E10,pidD=0.0,noise_level=0.0, rho_vs_chord=None):
         """
         Sets particle sources for a given species. The source_type can be:
         'external_gaussian', 'time_dependent_gaussian', 'constant', 'lambda_2D',
@@ -389,6 +389,8 @@ class PLASMA_SOLVER:
         full volume 0 <= rho <= 1, including when rho_max < 1.
         PID_pfuse_gaussian measures fusion power [W] inside [0,rho_max], so
         time_dependent_fusion_power must target that volume.
+        For pellet_model, rho_vs_chord optionally supplies the flux radius
+        along the pellet flight; see run_pellet_simulation.
         """
         import inspect
         
@@ -416,7 +418,8 @@ class PLASMA_SOLVER:
                     raise ValueError('ERROR: Need to provide pellet_size_mm, pellet_vel_ms, pellet_freq_Hz and a time depenedent factor for pellet model')
                 else:
                     self.particle_sources[species][source_type] = {'pellet_size_mm' : pellet_size_mm, 'pellet_vel_ms' : pellet_vel_ms, 'pellet_freq_Hz' : pellet_freq_Hz, 'time_factor': time_dependent_factor ,
-                                                                    'pellet_LtoD' : pellet_LtoD, 'pellet_mass_amu' : pellet_mass_amu, 'pellet_density_kgm3' : pellet_density_kgm3 }
+                                                                    'pellet_LtoD' : pellet_LtoD, 'pellet_mass_amu' : pellet_mass_amu, 'pellet_density_kgm3' : pellet_density_kgm3,
+                                                                    'rho_vs_chord' : rho_vs_chord }
             #
             case 'PID_edense_gaussian':
                 if((rho_0 is None) or (sigma_rho is None) or (max_injected_particles_per_sec is None) or (time_dependent_electron_dens_axis is None)):
@@ -1282,7 +1285,8 @@ class PLASMA_SOLVER:
                     aux_source = run_pellet_simulation(rp0_mm=rp0mm, v_pel_ms=v_pelms, 
                         ne_array=ne, te_keV_array=Te/1000.0, aminor=self.aminor, 
                         roa_array=rho_grid, dVdrho=dVdrho, rho_solid_kg_m3=pellet_density_kgm3,
-                        atomic_mass_amu=pellet_mass_amu, L_over_D=pellet_LtoD)
+                        atomic_mass_amu=pellet_mass_amu, L_over_D=pellet_LtoD,
+                        rho_vs_chord=self.particle_sources[species]['pellet_model'].get('rho_vs_chord'))
                     aux_source = f_pel_Hz*time_fact(t)*aux_source
 
                 case 'PID_edense_gaussian':
@@ -2746,7 +2750,7 @@ def polyfit_derivative_fast(x, y, deg):
 def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_array, dVdrho,
                             C_drift=0.00, injection_side='LFS',
                             rho_solid_kg_m3=200.0, atomic_mass_amu=2.014, L_over_D=0.9,
-                            output_time=False):
+                            output_time=False, rho_vs_chord=None):
     """
     Simulates a cylindrical pellet injection including full trans-axis flight,
     custom material properties, and cross-field plasmoid drift.
@@ -2761,8 +2765,10 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
 
     With distance x = v_pel*t and u = rp**(5/3), the solved equation is
     du/dx = -(5/3)*(K/v_pel)*ne(rho(x))**(1/3)*Te(rho(x))**1.64,
-    where rho(x) = abs(1-x/aminor). Integration stops at burnout (u=0)
-    or the opposite edge (x=2*aminor). Interval inventory losses are
+    where by default rho(x) = abs(1-x/aminor). An optional rho_vs_chord
+    interpolator instead supplies rho(x) and the flight length from its
+    domain. Integration stops at burnout (u=0) or the LCFS exit.
+    Interval inventory losses are
     deposited at their shifted midpoints and accumulated in radial bins.
     Each count is divided by its shell volume, integral(dVdrho d rho),
     using a piecewise-linear interpolant of dVdrho (with linear
@@ -2785,6 +2791,13 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
     atomic_mass_amu  : float, Atomic mass of the fuel species (default: 2.014 for Deuterium)
     L_over_D         : float, Constant Length / Diameter (default: 0.9)
     output_time      : bool, Also return full-ablation time if True (default: False)
+    rho_vs_chord     : optional 1D interpolator, rho as a function of distance
+                        traveled in meters from LCFS entry. Must expose an
+                        increasing .x knot array from 0 to the LCFS exit,
+                        return rho in [0,1], and have rho=1 at both endpoints.
+                        For example, VMEC.get_rho_vs_straight_path(theta,phi).
+                        None retains the diameter path of length 2*aminor.
+                        injection_side affects only drift for a custom path.
 
     Returns:
     --------
@@ -2841,26 +2854,49 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
     ne_func = interp1d(roa_sorted, ne_input[idx_sort], bounds_error=False, fill_value="extrapolate")
     te_func = interp1d(roa_sorted, te_input[idx_sort], bounds_error=False, fill_value="extrapolate")
 
+    # The interpolator domain defines the physical entry-to-exit distance.
+    if rho_vs_chord is None:
+        chord_exit = 2.0 * aminor
+        x_eval = np.linspace(0.0, chord_exit, 2000)
+
+        def rho_on_chord(x):
+            return np.clip(np.abs(1.0 - np.asarray(x) / aminor), 0.0, 1.0)
+    else:
+        if not callable(rho_vs_chord):
+            raise ValueError('rho_vs_chord must be a callable 1D interpolator')
+        knots = np.asarray(getattr(rho_vs_chord, 'x', []), dtype=float)
+        if (knots.ndim != 1 or knots.size < 2 or not np.all(np.isfinite(knots))
+                or knots[0] != 0.0 or np.any(np.diff(knots) <= 0)):
+            raise ValueError('rho_vs_chord.x must be an increasing finite grid from 0 to the LCFS exit')
+        chord_exit = float(knots[-1])
+        x_eval = np.unique(np.r_[np.linspace(0.0, chord_exit, 2000), knots])
+
+        def rho_on_chord(x):
+            rho = np.asarray(rho_vs_chord(x), dtype=float)
+            if (rho.shape != np.asarray(x).shape or not np.all(np.isfinite(rho))
+                    or np.any((rho < -1e-10) | (rho > 1.0 + 1e-10))):
+                raise ValueError('rho_vs_chord must return finite rho values in [0, 1] with the input shape')
+            return np.clip(rho, 0.0, 1.0)
+
+        rho_eval = rho_on_chord(x_eval)
+        if not np.allclose(rho_eval[[0, -1]], 1.0, rtol=0.0, atol=1e-8):
+            raise ValueError('rho_vs_chord must start and end on the LCFS (rho=1)')
+        chord_turn = x_eval[np.argmin(rho_eval)]
+
     # 3. ODE Solution (u = rp^(5/3))
     u0 = [(rp0_mm / 1000.0)**(5.0 / 3.0)]
 
     def pellet_ode(x, u):
         # Continue the smooth transformed RHS through zero so the terminal
         # event can locate burnout without a discontinuity in the RHS.
-        if injection_side.upper() == 'HFS':
-            X_geom = -1.0 + (x / aminor)
-        else:
-            X_geom = 1.0 - (x / aminor)
-
-        roa = np.clip(np.abs(X_geom), 0.0, 1.0)
+        roa = rho_on_chord(x)
         return [- (5.0 / 3.0) * (CRP_SI_KEV / v_pel_ms) * (ne_func(roa)**(1.0 / 3.0)) * (te_func(roa)**1.64)]
 
     def burnout_event(x, u): return u[0]
     burnout_event.terminal = True
     burnout_event.direction = -1
 
-    x_eval = np.linspace(0.0, 2.0 * aminor, 2000)
-    sol = solve_ivp(pellet_ode, (0.0, 2.0 * aminor), u0, t_eval=x_eval, events=burnout_event, rtol=1e-7, atol=1e-9)
+    sol = solve_ivp(pellet_ode, (0.0, chord_exit), u0, t_eval=x_eval, events=burnout_event, rtol=1e-7, atol=1e-9)
 
     if not sol.success:
         raise RuntimeError(f'Pellet ablation integration failed: {sol.message}')
@@ -2888,7 +2924,10 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
     u_mid = 0.5 * (u_steps[:-1] + u_steps[1:])
     rp_m_mid = np.maximum(u_mid, 0.0)**(3.0 / 5.0)
 
-    if injection_side.upper() == 'HFS':
+    if rho_vs_chord is not None:
+        launch_sign = -1.0 if injection_side.upper() == 'HFS' else 1.0
+        X_geom_mid = launch_sign * np.where(x_mid <= chord_turn, 1.0, -1.0) * rho_on_chord(x_mid)
+    elif injection_side.upper() == 'HFS':
         X_geom_mid = -1.0 + (x_mid / aminor)
     else:
         X_geom_mid = 1.0 - (x_mid / aminor)
