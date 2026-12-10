@@ -207,6 +207,11 @@ C-----------------------------------------------
       if (ier_flag .eq. successful_term_flag) THEN
           loc_ier_flag = norm_term_flag
       end if
+!     vmec.f resets ier_flag before the output call
+      IF (loc_ier_flag .eq. norm_term_flag .and.
+     &    MAX(fsqr, fsqz, fsql) .gt. ftolv) THEN
+          loc_ier_flag = more_iter_flag
+      END IF
 
       IF (lwrite .AND. loutput) THEN
 !
