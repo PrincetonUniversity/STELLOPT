@@ -406,9 +406,9 @@ class POPCON:
             ne0_cordey[k] = self.plasma_list[ix,iy].get_density('electrons',rho=0.0)
             T0_cordey[k] = self.plasma_list[ix,iy].get_temperature('deuterium',rho=0.0)
             
-            nustar = self.plasma_list[ix,iy].plot_nustar(R0=self.R,iota=self.iota,make_plot=False)
-            nustar_min[k] = np.min(nustar)
-            nustar_max[k] = np.max(nustar)
+            _, nustar = self.plasma_list[ix,iy].plot_nustar(R0=self.R,iota=self.iota,make_plot=False)
+            nustar_min[k] = min(np.min(values) for values in nustar.values())
+            nustar_max[k] = max(np.max(values) for values in nustar.values())
             
             try:
                 alphafrac_cordey[k] = np.max( self.plasma_list[ix,iy].get_density('helium4',rho=np.linspace(0,1,100)) / self.plasma_list[ix,iy].get_density('electrons',rho=np.linspace(0,1,100)) )
