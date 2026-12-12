@@ -15,13 +15,21 @@ EPS0 = 8.8541878188E-12 # Vacuum permittivity [F/m]
 
 class PLASMA_SOLVER:
     """Class for solving transport equations (density and pressure)
-
+    
     """
     
-    def __init__(self, list_of_species, solve_fast_alphas=False, tau_fast_alphas=0.5, constrain_nT=False, add_NEO=False):
+    def __init__(self, list_of_species, solve_fast_alphas=False, tau_fast_alphas=0.5, constrain_nT=False, add_NEO=False, rho_max=1.0):
         
         from collections import defaultdict
         
+        try:
+            rho_max = np.asarray(rho_max, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('rho_max must be a finite scalar satisfying 0 < rho_max <= 1') from exc
+        if rho_max.ndim != 0 or not np.isfinite(rho_max) or not (0 < rho_max <= 1):
+            raise ValueError('rho_max must be a finite scalar satisfying 0 < rho_max <= 1')
+        self.rho_max = float(rho_max)
+
         self.list_of_species = list_of_species
             
         # create plasma class with list_of_species
@@ -58,7 +66,7 @@ class PLASMA_SOLVER:
         self.energy_sources = defaultdict(lambda: defaultdict(dict))
         self.particle_sources = defaultdict(lambda: defaultdict(dict))
         
-        self.heat_fluxes_info = defaultdict(lambda: defaultdict(dict))
+        self.heat_fluxes_info = {}
         self.particle_fluxes_info = defaultdict(lambda: defaultdict(dict))
 
         print(f'Transport plasma solver for {self.list_of_species} INITIALIZED!')
@@ -66,7 +74,7 @@ class PLASMA_SOLVER:
     
     def set_edge_boundary_condition(self,field: str,species: str,val: float):
         """
-        Sets edge Dirichlet boundary conditions.
+        Sets Dirichlet boundary conditions at the computational edge rho=rho_max.
         Field can be 'density', 'temperature' or 'pressure'
         """
         
@@ -89,42 +97,56 @@ class PLASMA_SOLVER:
         
     def set_initial_profile(self,field: str, species: str, rho_vals, profile_vals):
         """
-        Sets profiles at t=t_start
+        Sets profiles at t=t_start using the full-equilibrium rho coordinate.
         Field can be 'density', 'temperature' or 'pressure'
+        Input coordinates must cover [0,rho_max] and may extend up to rho=1.
+        Temperature-to-pressure conversion also requires density data covering
+        every supplied temperature coordinate. Profiles are never extrapolated.
         """
         
         from scipy.interpolate import CubicSpline
         
         # check species exist in list_of_species
         if species not in self.list_of_species:
-            print(f"ERROR: Species {species} is not in the plasma.")
-            exit(1)
+            raise ValueError(f"ERROR: Species {species} is not in the plasma.")
         
-        # check rho_vals are in the range [0,1]
-        if( np.any((rho_vals<0) | (rho_vals>1))):
-            print('ERROR: rho_vals must be in the domain [0,1]')
-            exit(0)
+        rho_vals = np.asarray(rho_vals, dtype=float)
+        profile_vals = np.asarray(profile_vals, dtype=float)
+        if rho_vals.ndim != 1 or rho_vals.size < 2:
+            raise ValueError('rho_vals must be a one-dimensional array with at least two points')
+        if not np.all(np.isfinite(rho_vals)) or np.any((rho_vals < 0) | (rho_vals > 1)):
+            raise ValueError('rho_vals must contain finite coordinates in [0,1]')
+        if np.any(np.diff(rho_vals) <= 0):
+            raise ValueError('rho_vals must be strictly increasing')
+        if rho_vals[0] > 0 or rho_vals[-1] < self.rho_max:
+            raise ValueError(f'Initial {field} profile for {species} must cover [0,{self.rho_max}] without extrapolation')
+        if profile_vals.shape != rho_vals.shape or not np.all(np.isfinite(profile_vals)):
+            raise ValueError('profile_vals must be finite and have the same shape as rho_vals')
                             
         # create interpolating function
         if field=='density':
-            self.initial_density[species] = CubicSpline(rho_vals,profile_vals)
+            self.initial_density[species] = CubicSpline(rho_vals,profile_vals,extrapolate=False)
         elif field=='pressure':
-            self.initial_pressure[species] = CubicSpline(rho_vals,profile_vals)
+            self.initial_pressure[species] = CubicSpline(rho_vals,profile_vals,extrapolate=False)
         elif field=='temperature':
             if (species not in self.initial_density):
                 raise ValueError('Need to set density initial profile before setting temperature initial profile')
             else:
-                pressure = self.initial_density[species](rho_vals) * EC * profile_vals
-                self.initial_pressure[species] = CubicSpline(rho_vals,pressure)
+                density = self.initial_density[species]
+                if rho_vals[0] < density.x[0] or rho_vals[-1] > density.x[-1]:
+                    raise ValueError(f'Initial density profile for {species} must cover all temperature coordinates without extrapolation')
+                pressure = density(rho_vals) * EC * profile_vals
+                self.initial_pressure[species] = CubicSpline(rho_vals,pressure,extrapolate=False)
         else:
             raise ValueError('field is not valid...')
         
-    def read_restart_file(self,restart_filepath,tstart):
+    def _read_restart_file(self,restart_filepath,tstart):
         """
         Reads a restart .joblib file and sets initial profiles & BC's 
         according to last iteration in file.
         If tstart of current run does not match tend of restart file
         an error is given
+        The saved rho_grid must exactly match self.rho_grid since currently regridding is not allowed.
         """
         import joblib
         from pathlib import Path
@@ -143,6 +165,9 @@ class PLASMA_SOLVER:
         # Check list_of_species in file are the same as those in this run
         if (restart_solver.list_of_species != self.list_of_species):
             raise ValueError('Species in restart file different from species in current solver!')
+
+        if not np.array_equal(restart_solver.rho_grid, self.rho_grid):
+            raise ValueError('Restart rho_grid must exactly match the computational grid (same Nr and all rho coordinates)')
         
         # Set initial conditions and BC's of all species
         for species in self.list_of_species:
@@ -224,6 +249,7 @@ class PLASMA_SOLVER:
                     self.dVdr = CubicSpline(rho,dVdr(rho))
                     self.Baxis = B
                     self.Bref = B
+                    self.Bsq_spline = CubicSpline(rho,np.full_like(rho, B*B, dtype=float))
                     self.iota23 = iota23
                     
     def set_energy_source(self,species,source_type, total_power=None, sigma_rho=None, rho_0=None, 
@@ -232,8 +258,15 @@ class PLASMA_SOLVER:
         pidK=1.0,pidI=1.0E10,pidD=0.0,noise_level=0.00):
         """
         Sets energy sources for a given species. The source_type can be:
-        'external_gaussian', 'time_dependent_gaussian', 'Coll_Heat_Exchange', 'Er', 'alpha_heating', 'constant', 'lambda_2D' and 'Bremsstrahlung' (only for electrons)
+        'external_gaussian', 'time_dependent_gaussian', 'Coll_Heat_Exchange', 'Er', 'alpha_heating', 'constant', 'lambda_2D', 'Bremsstrahlung' and 'radiation'.
+        'Bremsstrahlung' and 'radiation' are electron sinks and are mutually
+        exclusive. 'radiation' includes Mavrin's bremsstrahlung+line+recombination losses for several impurities
+        plus BremsstrahlungPower for hydrogen, deuterium and tritium (which are not included in Mavrin's list)
         The 'Coll_Heat_Exchange' only needs to be set for electrons; once it's set it will be computed for ALL species
+        Gaussian total_power and PID power amplitudes refer to the full volume
+        0 <= rho <= 1. A truncated domain receives only its deposition fraction.
+        PID_pfuse_gaussian measures fusion power [W] only inside [0,rho_max];
+        time_dependent_fusion_power must specify a target for that same volume.
         """
         import inspect
         
@@ -243,12 +276,21 @@ class PLASMA_SOLVER:
             exit(1)
          
         match source_type:
-            case 'Bremsstrahlung':
-                if(species != 'electrons'): 
-                    print('ERROR: Bremsstrahlung is only source for electrons')
-                    exit(0)
-                else:
-                    self.energy_sources[species][source_type] = {}
+            case 'Bremsstrahlung' | 'radiation':
+                if species != 'electrons':
+                    raise ValueError(f'ERROR: {source_type} is only an energy sink for electrons')
+                other_source = 'radiation' if source_type == 'Bremsstrahlung' else 'Bremsstrahlung'
+                if other_source in self.energy_sources.get(species, {}):
+                    raise ValueError('ERROR: Can only use Bremsstrahlung OR radiation as an electron energy sink. Not possible to use them together as the radiation source already contains Bremsstrahlung.')
+                if source_type == 'radiation':
+                    from libstell.radiation import MAVRIN_COEFFICIENTS
+                    unsupported = [ion for ion in self.plasma.ion_species
+                                   if ion not in ('hydrogen', 'deuterium', 'tritium')
+                                   and self.plasma.Zcharge[ion] not in MAVRIN_COEFFICIENTS]
+                    if unsupported:
+                        raise ValueError('ERROR: No Mavrin radiation fit for ion species: '
+                                         + ', '.join(unsupported))
+                self.energy_sources[species][source_type] = {}
             #
             case 'external_gaussian':
                 if((total_power is None) or (sigma_rho is None) or (rho_0 is None)):
@@ -335,7 +377,7 @@ class PLASMA_SOLVER:
         cte_source=None, time_dependent_factor=None, lambda_function_2D=None,
         max_injected_particles_per_sec=None, time_dependent_electron_dens_axis=None, time_dependent_fusion_power=None, time_dependent_DT_temp_axis=None,
         pellet_size_mm=None, pellet_vel_ms=None, pellet_freq_Hz=None, pellet_LtoD=1.0, pellet_mass_amu = 2.014, pellet_density_kgm3 = 201.0,
-        pidK=1.0,pidI=1.0E10,pidD=0.0,noise_level=0.0):
+        pidK=1.0,pidI=1.0E10,pidD=0.0,noise_level=0.0, rho_vs_chord=None):
         """
         Sets particle sources for a given species. The source_type can be:
         'external_gaussian', 'time_dependent_gaussian', 'constant', 'lambda_2D',
@@ -343,6 +385,12 @@ class PLASMA_SOLVER:
         'pid_edense_gaussian' (for PID electron density control with gaussian soure),
         'protium generation' (for hydrogen)
         'deuterium_sink_protium_generation' (for deuterium)
+        Gaussian injected particle rates and PID rate amplitudes refer to the
+        full volume 0 <= rho <= 1, including when rho_max < 1.
+        PID_pfuse_gaussian measures fusion power [W] inside [0,rho_max], so
+        time_dependent_fusion_power must target that volume.
+        For pellet_model, rho_vs_chord optionally supplies the flux radius
+        along the pellet flight; see run_pellet_simulation.
         """
         import inspect
         
@@ -364,11 +412,14 @@ class PLASMA_SOLVER:
                     self.particle_sources[species][source_type] = {'injected_particles_per_sec' : injected_particles_per_sec, 'rho_0' : rho_0, 'sigma_rho' : sigma_rho, 'time_factor': time_dependent_factor }
             #
             case 'pellet_model':
+                if self.rho_max != 1.0:
+                    raise ValueError('ERROR: pellet_model requires rho_max=1.0')
                 if((pellet_size_mm is None) or (pellet_vel_ms is None) or (pellet_freq_Hz is None) or (time_dependent_factor is None)):
                     raise ValueError('ERROR: Need to provide pellet_size_mm, pellet_vel_ms, pellet_freq_Hz and a time depenedent factor for pellet model')
                 else:
                     self.particle_sources[species][source_type] = {'pellet_size_mm' : pellet_size_mm, 'pellet_vel_ms' : pellet_vel_ms, 'pellet_freq_Hz' : pellet_freq_Hz, 'time_factor': time_dependent_factor ,
-                                                                    'pellet_LtoD' : pellet_LtoD, 'pellet_mass_amu' : pellet_mass_amu, 'pellet_density_kgm3' : pellet_density_kgm3 }
+                                                                    'pellet_LtoD' : pellet_LtoD, 'pellet_mass_amu' : pellet_mass_amu, 'pellet_density_kgm3' : pellet_density_kgm3,
+                                                                    'rho_vs_chord' : rho_vs_chord }
             #
             case 'PID_edense_gaussian':
                 if((rho_0 is None) or (sigma_rho is None) or (max_injected_particles_per_sec is None) or (time_dependent_electron_dens_axis is None)):
@@ -399,15 +450,6 @@ class PLASMA_SOLVER:
                     'pid_K' : pidK, 'pid_Ti' : pidI, 'pid_Td' : pidD, 'pid_I' : 0.0,
                     'noise_level' : noise_level, 'previous_error' : 0.0}
                     print(f'Using PID_itemp_gaussian with pid_K={pidK}m^3/s, pid_tauI={pidI}s, pid_tauD={pidD}s and noise_level={noise_level}')
-            #
-            case 'PID_pradfrac_gaussian':
-                if((rho_0 is None) or (sigma_rho is None) or (time_dependent_factor is None)):
-                    raise ValueError('ERROR: Need to provide injected_particles_per_sec, rho_0, sigma_rho and a time depenedent factor for PID radiated fraction gaussian')
-                else:
-                    self.particle_sources[species][source_type] = {'injected_particles_per_sec' : injected_particles_per_sec, 'rho_0' : rho_0, 
-                    'sigma_rho' : sigma_rho, 'time_factor': time_dependent_factor,
-                    'pid_K' : pidK, 'pid_Ti' : pidI, 'pid_Td' : pidD, 'pid_I' : 0.0,
-                    'noise_level' : noise_level, 'previous_error' : 0.0}
             #
             case 'fast_alphas_source':
                 # check we are solving fast alphas
@@ -450,60 +492,100 @@ class PLASMA_SOLVER:
             case _:
                 raise ValueError(f'ERROR: Source type {source_type} is NOT possible')
                 
-    def set_heat_fluxes(self, type: str,surfaces=None,chi=None,chi_base=None,aLT_critical=None,alpha=None,stiffness=None,chi_electrons=None,convective_fact=None,mass_ref_species=None):
+    def set_heat_fluxes(self, species: str, type: str, *, chi_base=None, aLT_critical=None,
+                        stiffness=None, alpha=1.0, convective_fact=0.0, mass_ref_species=None, chi_2D=None,
+                        aLT_method='polyfit_der'):
         """
-        Sets heat flux for all species. In general, the heat flux for each species is:
+        Sets heat flux for a given species, replacing any previous configuration.
+        In general, the heat flux for each species is:
         Q = -n chi dT/dr + convective_fact*T*Gamma_turb
         The 'type' argument will set how chi is computed:
-        'diffusive' : 'chi' is constant and equal to all species
-        'beurskens' : 'chi_e' is constant for electrons; chi_ions are computed according to Beurskens model
-                       using aLT_critical, stiffness and alpha (can be functions of rho)
+        'diffusive' : chi is prescribed by chi_base
+        'beurskens' : chi is computed according to Beurskens model using chi_base,
+                       aLT_critical, stiffness, alpha and mass_ref_species [kg]
+        'chi_normalized_gB_2D' : 2D interpolating function as a function of (rho,a/LT)
+                       chi_2D(rho, aLT) returns chi/chi_gB for paired arrays.
+                       The diffusivity is multiplied by (Te/Ti)**alpha,
+                       with alpha=1.0 by default; electrons must be present.
+                       mass_ref_species [kg] sets the gyro-Bohm reference mass;
+                       the local species temperature is the reference temperature.
+        chi_base, aLT_critical, stiffness, alpha and convective_fact can be scalars
+        or functions of rho returning a scalar or an array of shape (Nr,).
+        For 'beurskens' and 'chi_normalized_gB_2D', aLT_method selects how to
+        compute a/LT = -(dT/drho)/T: 'polyfit_der' (default) uses a degree-12
+        polynomial fit; 'np_gradient' uses np.gradient with edge_order=2.
+        Other heat flux types ignore aLT_method.
+        Every species must be configured before running the solver.
         """
-            
+        if species not in self.list_of_species:
+            raise ValueError(f'ERROR: Species {species} is not in the plasma.')
+
+        config = {'type': type, 'chi_base': chi_base, 'convective_fact': convective_fact}
+        if type in ('beurskens', 'chi_normalized_gB_2D'):
+            if aLT_method not in ('polyfit_der', 'np_gradient'):
+                raise ValueError("ERROR: aLT_method must be 'polyfit_der' or 'np_gradient'!")
+            config['aLT_method'] = aLT_method
         match type:
-            case 'dkespenta':
-                raise ValueError('dkespenta heat fluxes not working')
-                # #checks that dkes_folder and surfaces are provided
-                # if( surfaces is None):
-                #     print('ERROR: surfaces must be provided!!')
-                #     exit(0)
-                    
-                # self.heat_fluxes_info['type'] = type
-                # self.heat_fluxes_info[type]['surfaces'] = surfaces
-                
             case 'diffusive':
                 #checks that diffusion coefficients are provided
-                if((chi is None) or (convective_fact is None)):
-                    raise ValueError('ERROR: chi and convective_fact must be provided!')
-                self.heat_fluxes_info['type'] = type
-                self.heat_fluxes_info[type]['chi'] = chi
-                self.heat_fluxes_info[type]['convective_fact'] = convective_fact
-                
+                if chi_base is None:
+                    raise ValueError('ERROR: chi_base must be provided!')
+
             case 'beurskens':
-                if( (chi_base is None) or (aLT_critical is None) or (alpha is None) or (stiffness is None) or (chi_electrons is None) or (convective_fact is None) or (mass_ref_species is None)):
-                    raise ValueError('ERROR: chi_base, aLT_critical, alpha, stiffness, chi_electrons, convective_fact and mass_ref_species must be given!')
-                self.heat_fluxes_info['type'] = type
-                self.heat_fluxes_info[type]['chi_base'] = chi_base
-                self.heat_fluxes_info[type]['aLT_critical'] = aLT_critical
-                self.heat_fluxes_info[type]['alpha'] = alpha
-                self.heat_fluxes_info[type]['stiffness'] = stiffness
-                self.heat_fluxes_info[type]['chi_electrons'] = chi_electrons
-                self.heat_fluxes_info[type]['convective_fact'] = convective_fact
-                self.heat_fluxes_info[type]['mass_ref_species'] = mass_ref_species        
-                
-            case 'dkespenta_beurskens':
-                raise ValueError('dkespenta_beurskens heat fluxes not working')
-                # if( (surfaces is None) or (chi_base is None) or (aLT_critical is None) or (alpha is None) or (stiffness is None) or (chi_electrons is None) or (convective_fact is None)):
-                #     print('ERROR: surfaces, chi_base, aLT_critical, alpha, stiffness, chi_electrons and convective_fact must be given!')
-                #     exit(0)
-                # self.heat_fluxes_info['type'] = type
-                # self.heat_fluxes_info[type]['surfaces'] = surfaces
-                # self.heat_fluxes_info[type]['chi_base'] = chi_base
-                # self.heat_fluxes_info[type]['aLT_critical'] = aLT_critical
-                # self.heat_fluxes_info[type]['alpha'] = alpha
-                # self.heat_fluxes_info[type]['stiffness'] = stiffness
-                # self.heat_fluxes_info[type]['chi_electrons'] = chi_electrons
-                # self.heat_fluxes_info[type]['convective_fact'] = convective_fact
+                if species not in self.plasma.ion_species:
+                    raise ValueError('ERROR: beurskens heat flux is only supported for ions!')
+                if 'electrons' not in self.list_of_species:
+                    raise ValueError('ERROR: beurskens heat flux requires electron temperature!')
+                if any(value is None for value in (chi_base, aLT_critical, stiffness, alpha, mass_ref_species)):
+                    raise ValueError('ERROR: chi_base, aLT_critical, stiffness, alpha and mass_ref_species must be given!')
+                mass = np.asarray(mass_ref_species, dtype=float)
+                if mass.ndim != 0 or not np.isfinite(mass) or mass <= 0:
+                    raise ValueError('ERROR: mass_ref_species must be a finite positive scalar in kg!')
+                config.update(aLT_critical=aLT_critical, stiffness=stiffness,
+                              alpha=alpha, mass_ref_species=float(mass))
+
+            case 'chi_normalized_gB_2D':
+                if 'electrons' not in self.list_of_species:
+                    raise ValueError('ERROR: chi_normalized_gB_2D heat flux requires electron temperature!')
+                if chi_2D is None:
+                    raise ValueError('ERROR: chi_2D must be provided')
+                if not callable(chi_2D):
+                    raise ValueError('ERROR: chi_2D must be a callable function of (rho, aLT)!')
+                # Validate once at setup, outside the subiteration loop.
+                from inspect import signature
+                rho_test = np.array([0.25, 0.75])
+                aLT_test = np.array([1.0, 2.0])
+                try:
+                    signature(chi_2D).bind(rho_test, aLT_test)
+                    chi_test = np.asarray(chi_2D(rho_test, aLT_test), dtype=float)
+                except Exception as exc:
+                    raise ValueError('ERROR: chi_2D must accept two arguments (rho, aLT), including paired arrays!') from exc
+                if chi_test.shape not in ((), rho_test.shape):
+                    raise ValueError('ERROR: chi_2D must return a scalar or an array with the same shape as rho and aLT!')
+                if not np.all(np.isfinite(chi_test)) or np.any(chi_test < 0):
+                    raise ValueError('ERROR: chi_2D must return finite nonnegative diffusivities!')
+                if mass_ref_species is None:
+                    raise ValueError('ERROR: mass_ref_species must be provided for gyro-Bohm normalization!')
+                mass = np.asarray(mass_ref_species, dtype=float)
+                if mass.ndim != 0 or not np.isfinite(mass) or mass <= 0:
+                    raise ValueError('ERROR: mass_ref_species must be a finite positive scalar in kg!')
+                config.pop('chi_base')
+                config.update(chi_2D=chi_2D, alpha=alpha, mass_ref_species=float(mass))
+
+            case _:
+                raise ValueError(f'ERROR: Unsupported heat flux type: {type}')
+
+        for name in ('chi_base', 'aLT_critical', 'stiffness', 'alpha', 'convective_fact'):
+            if name not in config or callable(config[name]):
+                continue
+            value = np.asarray(config[name], dtype=float)
+            if value.ndim != 0 or not np.isfinite(value):
+                raise ValueError(f'ERROR: {name} must be a finite scalar or a function of rho!')
+            if name in ('chi_base', 'stiffness') and value < 0:
+                raise ValueError(f'ERROR: {name} must be nonnegative!')
+            config[name] = float(value)
+
+        self.heat_fluxes_info[species] = config
                 
     def set_particle_fluxes(self, type: str, surfaces=None, Dn=None, cn=None, mass_ref_species=None):
         """
@@ -511,17 +593,7 @@ class PLASMA_SOLVER:
         Gamma = -Dn dn/dr with Dn constant and equal to all species
         """
             
-        match type:
-            case 'dkespenta':
-                raise ValueError('dkespenta particle flux not working')
-                # #checks that dkes_folder and surfaces are provided
-                # if( surfaces is None ):
-                #     print('ERROR:surfaces must be provided!!')
-                #     exit(0)
-                    
-                # self.particle_fluxes_info['type'] = type
-                # self.particle_fluxes_info[type]['surfaces'] = surfaces
-                
+        match type:         
             case 'diffusive':
                 #checks that diffusion coefficient is provided
                 if(Dn is None):
@@ -577,31 +649,34 @@ class PLASMA_SOLVER:
         If restart_filename is not None, overwrites eventually already defined initial profiles
         and BCs using profiles of the last iteration in restart file 
         The restart file is simply the output file of the previous simulation
+        The radial grid spans [0,rho_max], with rho normalized to the full
+        equilibrium minor radius, so its physical endpoint is aminor*rho_max.
         """
         
+        # Initialize rho grid
+        self.rho_grid = np.linspace(0.0,self.rho_max,Nr)
+        drho = self.rho_grid[1] - self.rho_grid[0]
+
+        # Initialize time grid
+        Nt = round( 1+(tend-tstart)/dt )
+        self.time = np.linspace(tstart,tend,Nt)
+
         # Updates initial conditions and boundary conditions with profiles in restart file
         if(restart_filename is not None):
-            self.read_restart_file(restart_filename,tstart)
+            self.restart = True
+            self._read_restart_file(restart_filename,tstart)
+        else:
+            self.restart = False
         
         # Check everything is set and ready to proceed with the run
         self.make_checks()
         
-        # Initialize rho grid
-        rho = np.linspace(0,1,Nr)
-        drho = rho[1]-rho[0]
-
-        # Initialize time grid
-        Nt = round( 1+(tend-tstart)/dt )
-        time = np.linspace(tstart,tend,Nt)
-            
         # save grids in class
-        self.time = time
         self.tstart = tstart
         self.tend = tend
         self.Nt = Nt
         self.dt = dt
-        self.rho_grid = rho
-        self.r_grid = rho * self.aminor
+        self.r_grid = self.rho_grid * self.aminor
         self.drho = drho
         self.dr = drho * self.aminor
         self.Nr = Nr
@@ -626,7 +701,7 @@ class PLASMA_SOLVER:
     
         start_time = perf_counter() 
         ### LOOP IN TIME STARTING AT t=tstart+dt ###
-        for it,t in enumerate(time[1:],start=1):
+        for it,t in enumerate(self.time[1:],start=1):
             self.it = it
             
             # the first subiter corresponds to the last time iteration
@@ -655,7 +730,7 @@ class PLASMA_SOLVER:
                 # compute fluxes and diffusion coefficients
                 self.call_fluxes(it)
                 
-                # set explicit sources
+                # Set explicit energy and particle sources.
                 for species in self.list_of_species:
                     self.set_explicit_energy_sources(species,it)
                     self.set_explicit_particle_sources(species,it)
@@ -688,14 +763,14 @@ class PLASMA_SOLVER:
     
     def make_checks(self):
         """
-        Before running the simulation, checks if dVdr, initial profiles, BCs 
+        Before running the simulation, checks if dVdr, aminor, initial profiles, BCs
         and fluxes types have been set
         Checks consistency between initial profiles and Dirichlet BCs
         """
         
         # check equilibrium exists
-        if(not hasattr(self,'dVdr')):
-            raise ValueError('ERROR: dVdr MUST BE SET!!')
+        if not hasattr(self, 'dVdr') or not hasattr(self, 'aminor'):
+            raise ValueError('Call set_equilibrium() before running the solver')
         
         for species in self.list_of_species:
             
@@ -707,22 +782,36 @@ class PLASMA_SOLVER:
             if (species not in self.initial_density or species not in self.initial_pressure):
                 raise KeyError(f"Missing initial profile for species: {species}")
             
-            # check consistency between boundary conditions and initial profiles
-            if(not np.isclose(self.initial_density[species](1),self.edge_density_BC[species],rtol=1E-7, atol=1E-12)):
-                raise ValueError(f'Edge density BC not consistent w/ initial density profile')
-            if(not np.isclose(self.initial_pressure[species](1),self.edge_pressure_BC[species],rtol=1E-7, atol=1E-12)):
-                raise ValueError(f'Edge pressure/temperature BC not consistent w/ initial temperature profile')
-            
-            # tol = np.abs(self.edge_density_BC[species]) * np.finfo(float).eps
-            # if( np.abs(self.initial_density[species](1)-self.edge_density_BC[species]) > 5*tol ):
-            #     raise ValueError(f'Edge density BC not consistent w/ initial density profile')
-            # tol = np.abs(self.edge_pressure_BC[species]) * np.finfo(float).eps
-            # if( np.abs(self.initial_pressure[species](1)-self.edge_pressure_BC[species]) > 10*tol ):
-            #     raise ValueError(f'Edge pressure/temperature BC not consistent w/ initial temperature profile')
+            for field, profile in (('density', self.initial_density[species]),
+                                   ('pressure', self.initial_pressure[species])):
+                if profile.x[0] > 0 or profile.x[-1] < self.rho_max:
+                    raise ValueError(f'Initial {field} profile for {species} must cover [0,{self.rho_max}] without extrapolation')
+
+            # Check consistency at the computational boundary, not at rho=1.
+            if(not np.isclose(self.initial_density[species](self.rho_max),self.edge_density_BC[species],rtol=1E-7, atol=1E-12)):
+                raise ValueError(f'Edge density BC for {species} not consistent with initial profile at rho={self.rho_max}')
+            if(not np.isclose(self.initial_pressure[species](self.rho_max),self.edge_pressure_BC[species],rtol=1E-7, atol=1E-12)):
+                raise ValueError(f'Edge pressure/temperature BC for {species} not consistent with initial profile at rho={self.rho_max}')
+
+        if self.constrain_nT:
+            if 'deuterium' not in self.list_of_species or 'tritium' not in self.list_of_species:
+                raise ValueError('constrain_nT requires both deuterium and tritium')
+            if not np.isclose(self.edge_density_BC['tritium'], self.edge_density_BC['deuterium'], rtol=1E-7, atol=1E-12):
+                raise ValueError('Edge tritium density must equal edge deuterium density when constrain_nT=True')
+
+        if 'electrons' in self.list_of_species:
+            electron_density = sum(self.plasma.Zcharge[ion] * self.edge_density_BC[ion]
+                                   for ion in self.plasma.ion_species)
+            if self.solve_fast_alphas and hasattr(self, 'alphas_fast_density_restart'):
+                electron_density += 2 * self.alphas_fast_density_restart[-1]
+            if not np.isclose(self.edge_density_BC['electrons'], electron_density, rtol=1E-7, atol=1E-12):
+                raise ValueError('Edge electron density must satisfy quasineutrality, including any initial fast alphas')
             
         # check fluxes info is set
-        if(not hasattr(self,'heat_fluxes_info')):
-            raise KeyError('ERROR: set_heat_fluxes must be called before running!!')
+        missing_heat_fluxes = [species for species in self.list_of_species
+                               if species not in self.heat_fluxes_info]
+        if missing_heat_fluxes:
+            raise KeyError(f'ERROR: Missing heat flux configuration for species: {", ".join(missing_heat_fluxes)}')
         if(not hasattr(self,'particle_fluxes_info')):
             raise KeyError('ERROR: set_particle_fluxes must be called before running!!')
         
@@ -742,6 +831,7 @@ class PLASMA_SOLVER:
         print(f' *  tend   = {self.tend:5.2f}s    *')
         print(f' *  dt     = {self.dt:5.3f}s    *')
         print(f' *  Nt     = {self.Nt:3}       *')
+        print(f' *  rho_max = {self.rho_max:5.3f}    *')
         print(f' *  drho   = {self.drho:5.3f}     *')
         if(self.add_NEO):
             print(f' *  dt_NEO = {self.dt*self.nsteps_per_NEO:5.3f}s    *')
@@ -814,6 +904,8 @@ class PLASMA_SOLVER:
             self.explicit_energy_sources[species] = {}
             for source_type in self.energy_sources[species].keys():
                 self.explicit_energy_sources[species][source_type] = np.zeros((Nt,Nr))
+            if getattr(self, 'solve_coll_heat_exchange', False):
+                self.explicit_energy_sources[species]['Coll_Heat_Exchange'] = np.zeros((Nt,Nr))
             self.explicit_particle_sources[species] = {}
             for source_type in self.particle_sources[species].keys():
                 self.explicit_particle_sources[species][source_type] = np.zeros((Nt,Nr))
@@ -849,10 +941,12 @@ class PLASMA_SOLVER:
             except:
                 self.N['alphas_fast'][0,:] = 0.0
             
-        # set sources at t=0
+        # Set explicit energy and particle sources at t=0.
         for species in self.list_of_species:
-                self.set_explicit_energy_sources(species,it=0)
-                self.set_explicit_particle_sources(species,it=0)
+            self.set_explicit_energy_sources(species,it=0)
+            self.set_explicit_particle_sources(species,it=0)
+        if getattr(self, 'solve_coll_heat_exchange', False):
+            self.get_collisionalHeatExchange(it=0)
                 
         # set NEO coefficients
         if(self.add_NEO):
@@ -879,38 +973,33 @@ class PLASMA_SOLVER:
     def setup_fluxes_type(self):
         """
         Selects the flux computation functions based on 
-        self.particle_fluxes_info['type'] and self.heat_fluxes_info['type']
+        self.particle_fluxes_info['type'] and self.heat_fluxes_info[species]['type']
         """
         
         ptype = self.particle_fluxes_info['type']
-        htype = self.heat_fluxes_info['type']
-
-        if (ptype in ['dkespenta'] or htype in ['dkespenta', 'dkespenta_beurskens']):
-            raise ValueError('The DKES+PENTA functionality is broken!!')
 
         # Particle flux function
         if ptype == 'diffusive':
             self.particle_flux_func = self.compute_diffusive_particle_flux
         elif ptype == 'diffusive_advective':
             self.particle_flux_func = self.compute_diffusive_advective_particle_flux
-        elif ptype == 'dkespenta':
-            self.particle_flux_func = self.compute_NEO_particle_flux
         elif ptype == 'normalized_Dn_cn_rho_aLn_dependent':
             self.particle_flux_func = self.compute_normalized_Dn_cn_rho_aLn_dependent_particle_flux
         else:
             raise ValueError('Unsupported particle flux type')
 
         # Heat flux function
-        if htype == 'diffusive':
-            self.heat_flux_func = self.compute_diffusive_heat_flux
-        elif htype == 'beurskens':
-            self.heat_flux_func = self.compute_beurskens_heat_flux
-        elif htype == 'dkespenta':
-            self.heat_flux_func = self.compute_NEO_heat_flux
-        elif htype == 'dkespenta_beurskens':
-            self.heat_flux_func = self.compute_NEO_plus_beurskens_heat_flux
-        else:
-            raise ValueError('Unsupported heat flux type')
+        models = {
+            'diffusive': self.compute_diffusive_chi,
+            'beurskens': self.compute_beurskens_chi,
+            'chi_normalized_gB_2D': self.compute_normalized_gB_chi,
+        }
+        self.heat_flux_funcs = {}
+        for species in self.list_of_species:
+            htype = self.heat_fluxes_info[species]['type']
+            if htype not in models:
+                raise ValueError(f'Unsupported heat flux type for {species}: {htype}')
+            self.heat_flux_funcs[species] = models[htype]
              
     def call_fluxes(self,it):
         """Computes fluxes at iteration it"""
@@ -918,20 +1007,34 @@ class PLASMA_SOLVER:
         # Particle Fluxes
         self.particle_flux_func(it)
         # Heat Fluxes
-        self.heat_flux_func(it)
+        for species in self.list_of_species:
+            config = self.heat_fluxes_info[species]
+            chi = self.heat_flux_funcs[species](species, it, config)
+            convective_fact = self._evaluate_heat_flux_parameter(config['convective_fact'], 'convective_fact')
+            self.set_heat_transport_coefficients(species, it, chi, convective_fact,
+                                                 average_diffusion=(config['type'] in ('beurskens', 'chi_normalized_gB_2D')))
         
         if(self.add_NEO):
             # add NEO fluxes to self.Dp, self.cp, self.Dn, self.cn
             self.add_NEO_transport_coefficients(it)
             
         
+    def _normalized_gaussian_source(self, rho_0, sigma_rho):
+        """Return a Gaussian on rho_grid with unit full-equilibrium volume integral."""
+        
+        rho_integral = np.linspace(0.0, 1.0, 100)
+        integrand = np.exp(-((rho_integral - rho_0) / sigma_rho)**2) * self.dVdr(rho_integral)
+        integral = np.trapezoid(integrand, rho_integral * self.aminor)
+        return np.exp(-((self.rho_grid - rho_0) / sigma_rho)**2) / integral
+
     def set_explicit_energy_sources(self,species: str, it):
         """
         Computes total explicit energy source of a given species
         at iteration it using info in self.energy_sources[species]
         Returns 1D-array of same size as rho_grid
         """
-        from libstell.fusion import FUSION  
+        from libstell.fusion import FUSION
+        from libstell.radiation import BremsstrahlungPower, mavrin_cooling_rate
         from numpy.random import rand
         fusion = FUSION()
 
@@ -949,39 +1052,32 @@ class PLASMA_SOLVER:
                         zi = self.plasma.Zcharge[ion]
                         ni = self.N[ion][it,:]
 
-                        aux_source -= fusion.BremsstrahlungPower(zi,ni,ne,Te)
-                        
+                        aux_source -= BremsstrahlungPower(zi,ni,ne,Te)
+
+                case 'radiation':
+                    ne = self.N['electrons'][it,:]
+                    Te = self.T['electrons'][it,:]
+                    for ion in self.plasma.ion_species:
+                        zi = self.plasma.Zcharge[ion]
+                        ni = self.N[ion][it,:]
+                        if ion in ('hydrogen', 'deuterium', 'tritium'):
+                            aux_source -= BremsstrahlungPower(zi,ni,ne,Te)
+                        else:
+                            aux_source -= ne * ni * mavrin_cooling_rate(zi, Te)
+
                 case 'external_gaussian':
                     rho_0 = self.energy_sources[species]['external_gaussian']['rho_0']
-                    r0 = rho_0 * self.aminor
                     sigma_rho = self.energy_sources[species]['external_gaussian']['sigma_rho']
-                    sigma_r = sigma_rho*self.aminor
-                    r = self.rho_grid * self.aminor
                     P_IN = self.energy_sources[species]['external_gaussian']['total_power']
-                    #
-                    integrand = np.exp(-(r-r0)**2/sigma_r**2) * self.dVdr(self.rho_grid)
-                    integrand = integrand.flatten()
-                    #
-                    cte = P_IN / np.trapezoid(integrand,r)
-                    #
-                    aux_source = cte * np.exp(-(r-r0)**2/sigma_r**2)
+                    aux_source = P_IN * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
                 case 'time_dependent_gaussian':
                     rho_0 = self.energy_sources[species]['time_dependent_gaussian']['rho_0']
-                    r0 = rho_0 * self.aminor
                     sigma_rho = self.energy_sources[species]['time_dependent_gaussian']['sigma_rho']
-                    sigma_r = sigma_rho*self.aminor
-                    r = self.rho_grid * self.aminor
                     P_IN = self.energy_sources[species]['time_dependent_gaussian']['total_power']
-                    #
-                    integrand = np.exp(-(r-r0)**2/sigma_r**2) * self.dVdr(self.rho_grid)
-                    integrand = integrand.flatten()
-                    #
-                    cte = P_IN / np.trapezoid(integrand,r)
-                    #
                     time_fact = self.energy_sources[species]['time_dependent_gaussian']['time_factor']
                     t = self.time[it]
-                    aux_source = cte * np.exp(-(r-r0)**2/sigma_r**2) * time_fact(t)
+                    aux_source = P_IN * time_fact(t) * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
                 case 'Coll_Heat_Exchange':
                     # this source is fully implicit and is computed inside get_LHS_pressure
@@ -1023,7 +1119,7 @@ class PLASMA_SOLVER:
                     t         = self.time[it]
                     setpoint  = self.energy_sources[species]['PID_pfuse_gaussian']['time_dependent_fusion_power'](t) # Set Point
                     it1       = it #max(it - 1,2)
-                    # Compute fusion power
+                    # Measure fusion power in the simulated volume [0,rho_max].
                     nD = self.N['deuterium'][it1,:]
                     nT = self.N['tritium'][it1,:]
                     TD = self.T['deuterium'][it1,:]
@@ -1043,13 +1139,8 @@ class PLASMA_SOLVER:
                     # If clipped, then set previous integral to zero (anti wind-up)
                     if np.isclose(control,0) or np.isclose(control,power_max):
                         self.energy_sources[species]['PID_pfuse_gaussian']['pid_I'] = 0.0     
-                    # Compute integrand
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    # 
-                    cte = control / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    # Normalize the controlled amplitude over the full equilibrium.
+                    aux_source = control * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
                 case 'PID_etemp_gaussian':
                     # These define the gaussian
@@ -1076,13 +1167,8 @@ class PLASMA_SOLVER:
                     # If clipped, then set previous integral to zero (anti wind-up)
                     if np.isclose(control,0) or np.isclose(control,power_max):
                         self.energy_sources[species]['PID_etemp_gaussian']['pid_I'] = 0.0  
-                    # Compute integrand
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    # 
-                    cte = control / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    # Normalize the controlled amplitude over the full equilibrium.
+                    aux_source = control * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
                 case 'PID_itemp_gaussian':
                     # These define the gaussian
@@ -1109,13 +1195,8 @@ class PLASMA_SOLVER:
                     # If clipped, then set previous integral to zero (anti wind-up)
                     if np.isclose(control,0) or np.isclose(control,power_max):
                         self.energy_sources[species]['PID_itemp_gaussian']['pid_I'] = 0.0 
-                    # Compute integrand
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    # 
-                    cte = control / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    # Normalize the controlled amplitude over the full equilibrium.
+                    aux_source = control * self._normalized_gaussian_source(rho_0, sigma_rho)
 
                 case _:
                     print(f'ERROR: Source type {source_type} not defined....')
@@ -1144,27 +1225,15 @@ class PLASMA_SOLVER:
                     rho_0 = self.particle_sources[species]['external_gaussian']['rho_0']
                     sigma_rho = self.particle_sources[species]['external_gaussian']['sigma_rho']
                     injected_particles_per_sec = self.particle_sources[species]['external_gaussian']['injected_particles_per_sec']
-                    #
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    #
-                    cte = injected_particles_per_sec / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    aux_source = injected_particles_per_sec * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
                 case 'time_dependent_gaussian':
                     rho_0 = self.particle_sources[species]['time_dependent_gaussian']['rho_0']
                     sigma_rho = self.particle_sources[species]['time_dependent_gaussian']['sigma_rho']
                     injected_particles_per_sec = self.particle_sources[species]['time_dependent_gaussian']['injected_particles_per_sec']
                     time_fact = self.particle_sources[species]['time_dependent_gaussian']['time_factor']
-                    #
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    #
-                    cte = injected_particles_per_sec / np.trapezoid(integrand,self.r_grid)
-                    #
                     t = self.time[it]
-                    aux_source = time_fact(t) * cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    aux_source = time_fact(t) * injected_particles_per_sec * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
                 case 'alpha_particles_sink':
                     nD = self.N['deuterium'][it,:]
@@ -1216,7 +1285,8 @@ class PLASMA_SOLVER:
                     aux_source = run_pellet_simulation(rp0_mm=rp0mm, v_pel_ms=v_pelms, 
                         ne_array=ne, te_keV_array=Te/1000.0, aminor=self.aminor, 
                         roa_array=rho_grid, dVdrho=dVdrho, rho_solid_kg_m3=pellet_density_kgm3,
-                        atomic_mass_amu=pellet_mass_amu, L_over_D=pellet_LtoD)
+                        atomic_mass_amu=pellet_mass_amu, L_over_D=pellet_LtoD,
+                        rho_vs_chord=self.particle_sources[species]['pellet_model'].get('rho_vs_chord'))
                     aux_source = f_pel_Hz*time_fact(t)*aux_source
 
                 case 'PID_edense_gaussian':
@@ -1242,13 +1312,8 @@ class PLASMA_SOLVER:
                     # If clipped, then set previous integral to zero (anti wind-up)
                     if np.isclose(control,0) or np.isclose(control,N_IN_max):
                         self.particle_sources[species]['PID_edense_gaussian']['pid_I'] = 0.0     
-                    # Compute integrand
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    # 
-                    cte = control / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    # Normalize the controlled amplitude over the full equilibrium.
+                    aux_source = control * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
                 case 'PID_pfuse_gaussian':
                     # These define the gaussian
@@ -1264,7 +1329,7 @@ class PLASMA_SOLVER:
                     t         = self.time[it]
                     setpoint  = self.particle_sources[species]['PID_pfuse_gaussian']['time_dependent_fusion_power'](t) # Set Point
                     it1       = it #max(it - 1,2)
-                    # Compute fusion power
+                    # Measure fusion power in the simulated volume [0,rho_max].
                     nD = self.N['deuterium'][it1,:]
                     nT = self.N['tritium'][it1,:]
                     TD = self.T['deuterium'][it1,:]
@@ -1283,13 +1348,8 @@ class PLASMA_SOLVER:
                     # If clipped, then set previous integral to zero (anti wind-up)
                     if np.isclose(control,0) or np.isclose(control,N_IN_max):
                         self.particle_sources[species]['PID_pfuse_gaussian']['pid_I'] = 0.0
-                    # Compute integrand
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    # 
-                    cte = control / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    # Normalize the controlled amplitude over the full equilibrium.
+                    aux_source = control * self._normalized_gaussian_source(rho_0, sigma_rho)
                 
                 case 'PID_itemp_gaussian':
                     # These define the gaussian
@@ -1315,75 +1375,9 @@ class PLASMA_SOLVER:
                         self.particle_sources[species]['PID_edense_gaussian']['pid_I'] = 0.0                  
                     # Threshold control
                     control = np.clip(control,0,N_IN_max)
-                    # Compute integrand
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    # 
-                    cte = control / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
+                    # Normalize the controlled amplitude over the full equilibrium.
+                    aux_source = control * self._normalized_gaussian_source(rho_0, sigma_rho)
                     
-                case 'PID_pradfrac_gaussian':
-                    # These define the gaussian
-                    rho_0     = self.particle_sources[species]['PID_pradfrac_gaussian']['rho_0']
-                    sigma_rho = self.particle_sources[species]['PID_pradfrac_gaussian']['sigma_rho']
-                    time_fact = self.particle_sources[species]['PID_pradfrac_gaussian']['time_factor']
-                    pid_K     = self.particle_sources[species]['PID_pradfrac_gaussian']['pid_K']
-                    pid_Ti    = self.particle_sources[species]['PID_pradfrac_gaussian']['pid_Ti']
-                    pid_Td    = self.particle_sources[species]['PID_pradfrac_gaussian']['pid_Td']
-                    Ival      = self.particle_sources[species]['PID_pradfrac_gaussian']['pid_I']
-                    N_IN      = self.particle_sources[species]['PID_pradfrac_gaussian']['injected_particles_per_sec']
-                    noise     = self.particle_sources[species]['PID_pradfrac_gaussian']['noise_level']
-                    error_old = self.particle_sources[species]['PID_pradfrac_gaussian']['previous_error']
-                    t              = self.time[it]
-                    setpoint       = self.particle_sources[species]['PID_pradfrac_gaussian']['time_factor'](t) # Set Point
-                    it1            = max(it - 1,2)
-                    dt             = self.dt
-                    # Compute ECRH power
-                    integrand = 0.0
-                    for ttype in ['external_gaussian','time_dependent_gaussian','PID_etemp_gaussian']:
-                        if ttype in self.explicit_energy_sources['electrons'].keys():
-                            integrand += self.explicit_energy_sources['electrons'][ttype][it1,:]
-                    P_ECRH = max(np.trapezoid(integrand,self.r_grid),0.0)
-                    if np.isnan(P_ECRH): P_ECRH = 0.0
-                    # Compute Bremstahlung
-                    integrand = 0.0
-                    ne = self.N['electrons'][it1,:]
-                    Te = self.T['electrons'][it1,:]
-                    for ion in self.plasma.ion_species:
-                        zi = self.plasma.Zcharge[ion]
-                        ni = self.N[ion][it1,:]
-                        integrand += fusion.BremsstrahlungPower(zi,ni,ne,Te)
-                    P_BREM = max(np.trapezoid(integrand,self.r_grid),0.0)
-                    if np.isnan(P_BREM): P_BREM = 0.0
-                    # Compute fusion power
-                    P_ALPHA = 0.0
-                    if False:
-                        nD = self.N['deuterium'][it1,:]
-                        nT = self.N['tritium'][it1,:]
-                        TD = self.T['deuterium'][it1,:]
-                        TT = self.T['tritium'][it1,:]
-                        integrand = fusion.alphaPower(nD,nT,TD,TT)*self.dVdr(rho_grid)
-                        integrand = integrand.flatten()
-                        P_ALPHA = max(np.trapezoid(integrand,self.r_grid),0.0)*5.0 #alpha to neutron
-                        if np.isnan(P_ALPHA): P_ALPHA = 0.0
-                    # Compute Fraction
-                    p_val = P_BREM / (P_ALPHA+P_ECRH+1.0)
-                    print(p_val,P_BREM,P_ALPHA,P_ECRH)
-                    p_val = p_val * (1.0 + (rand()-0.5)*2.0*noise)
-                    control, error, Ival = self.pid_controller(setpoint, p_val, pid_K, pid_Ti, pid_Td, error_old, Ival, dt)
-                    self.particle_sources[species]['PID_pradfrac_gaussian']['pid_I'] = Ival
-                    self.particle_sources[species]['PID_pradfrac_gaussian']['previous_error'] = error
-                    # Adjust U 
-                    control = max(control,0)
-                    control = min(control,N_IN)
-                    # Compute integrand
-                    integrand = np.exp(-(rho_grid-rho_0)**2/sigma_rho**2) * self.dVdr(rho_grid)
-                    integrand = integrand.flatten()
-                    # 
-                    cte = control / np.trapezoid(integrand,self.r_grid)
-                    #
-                    aux_source = cte * np.exp(-(rho_grid-rho_0)**2/sigma_rho**2)
                     
             # bookeeping
             self.explicit_particle_sources[species][source_type][it,:] = aux_source
@@ -1398,70 +1392,143 @@ class PLASMA_SOLVER:
         control = kp * (error + integral/tau_i + tau_d * derivative)
         return control, error, integral
             
-    def compute_diffusive_heat_flux(self,it):
+    def _evaluate_heat_flux_parameter(self, value, name):
+        """Evaluate a scalar or function of rho as a finite array of shape (Nr,)."""
+        if callable(value):
+            value = value(self.rho_grid)
+        value = np.asarray(value, dtype=float)
+        if value.ndim == 0:
+            value = np.full(self.Nr, float(value))
+        elif value.shape != (self.Nr,):
+            raise ValueError(f'ERROR: {name} must return a scalar or an array of shape ({self.Nr},)!')
+        if not np.all(np.isfinite(value)):
+            raise ValueError(f'ERROR: {name} must contain only finite values!')
+        if name in ('chi_base', 'stiffness', 'chi_2D') and np.any(value < 0):
+            raise ValueError(f'ERROR: {name} must be nonnegative!')
+        return value
+
+    def compute_diffusive_chi(self, species, it, config):
+        """Return the prescribed diffusivity for one species."""
+        return self._evaluate_heat_flux_parameter(config['chi_base'], 'chi_base')
+
+    def compute_normalized_gB_chi(self, species, it, config):
+        """Evaluate chi/chi_gB(rho, a/LT) and return chi in m^2/s"""
+        
+        T_ion = self.T[species][it,:]
+        n_ion = self.N[species][it,:]
+        Te = self.T['electrons'][it, :]
+        #
+        alpha = self._evaluate_heat_flux_parameter(config['alpha'], 'alpha')
+        if config['aLT_method'] == 'polyfit_der':
+            dTdrho = polyfit_derivative_fast(self.rho_grid, T_ion, deg=12)
+        else:
+            dTdrho = np.gradient(T_ion, self.rho_grid, edge_order=2)
+        aLT = -dTdrho / T_ion
+        #
+        chi_normalized = self._evaluate_heat_flux_parameter(
+            config['chi_2D'](self.rho_grid, aLT), 'chi_2D')
+        
+        # gyro-Bohm normalization
+        mref = config['mass_ref_species']
+        Tref = T_ion # self.T[ref_species][it,:]
+        nref = n_ion # self.N[ref_species][it,:] --> cannot use this one, as this poses issue to the impurities
+        Q_gB = 2.0*np.sqrt(2)*nref*np.sqrt(mref)*(EC*Tref)**2.5 / (EC*self.Bref*self.aminor)**2
+        #
+        chi_gB = Q_gB * self.aminor/(n_ion*EC*T_ion)
+        
+        return chi_normalized * chi_gB * (Te / T_ion)**alpha
+
+    def set_heat_transport_coefficients(self, species, it, chi, convective_fact, average_diffusion=False):
         """
         Computes the coefficients Dp (diffusion) and cp (convection) of
-        each species assuming a simple diffusive mode, which are then used to 
+        a given species from its diffusivity, which are then used to
         fill the LHS_pressure matrix. The coefficients are computed such that 
         the heat flux is Q = -Dp*dp/dr + cp*p. This allows for the pressure to 
         be evolved in time according to LoDestro's method
+        For Beurskens and chi_normalized_gB_2D, only Dp is averaged over
+        subiterations; cp retains the instantaneous diffusivity.
         """
-        from scipy.interpolate import CubicSpline
-        
         r_grid = self.r_grid
-        
-        for species in self.list_of_species:
-            
-            chi = self.heat_fluxes_info['diffusive']['chi']
-            convective_fact = self.heat_fluxes_info['diffusive']['convective_fact']
-            
-            # p_r = CubicSpline(r_grid,self.P[species][it,:])
-            # dpdr = p_r.derivative()
-            # dpdr = dpdr(r_grid)
-            p_r = self.P[species][it,:]
-            dpdr = akima_derivative(r_grid,p_r)
-            
-            # n_r = CubicSpline(r_grid,self.N[species][it,:])
-            # dndr = n_r.derivative()
-            n_r = self.N[species][it,:]
-            dndr = akima_derivative(r_grid,n_r)
-            
+
+        p_r = self.P[species][it,:]
+        # n_r = CubicSpline(r_grid,self.N[species][it,:])
+        # dndr = n_r.derivative()
+
+        n_r = self.N[species][it,:]
+        # dndr = dndr(r_grid)
+        dndr = akima_derivative(r_grid,n_r)
+
+        if average_diffusion:
+            D = chi
+
+            # save D of ALL subiter
+            self.Dp_keep[species][it].append(np.array(D))
+
+            # average to smooth-out eventual oscillations
+            D_avg = np.mean(np.array(self.Dp_keep[species][it]), axis=0)
+
+            self.Dp[species][it,:] = D_avg
+        else:
             self.Dp[species][it,:] = chi
-            
-            c = (chi/n_r)*dndr + convective_fact*self.Gamma_turb[species][it,:]/n_r
-            c[0] = 0.0
-            
-            self.cp[species][it,:] = c
-            
-            # this is for bookeeping
-            self.Q_turb[species][it,:] = -chi * dpdr + p_r*( (chi/n_r)*dndr + convective_fact*self.Gamma_turb[species][it,:]/n_r)
-            
+
+        c = (chi/n_r)*dndr + convective_fact*self.Gamma_turb[species][it,:]/n_r
+        c[0] = 0.0
+
+        # should we also average 'c' ??
+
+        self.cp[species][it,:] = c
+
+        # this is for bookeeping
+        self.Q_turb[species][it,:] = self._compute_flux_on_grid(
+            p_r, self.Dp[species][it,:], c)
+
+    def _compute_flux_on_grid(self, field, diffusion, convection):
+        """Return a flux computed at cell faces on the computational radial grid.
+
+        Face transport rates match the interior stencils in get_LHS_density
+        and get_LHS_pressure for flux = -diffusion * dfield/dr + convection *
+        field. Linearly interpolate dV/dr * flux, then divide by nodal dV/dr.
+        Set flux=0 at the axis and linearly extrapolate the last two face
+        rates to the outer boundary. The returned array has shape (Nr,).
+        """
+        r = self.r_grid
+        area = self.dVdr(self.rho_grid) if callable(self.dVdr) else self.dVdr
+        area_faces = 0.5 * (area[:-1] + area[1:])
+        diffusion_faces = 0.5 * (diffusion[:-1] + diffusion[1:])
+        convective_rate = area * convection * field
+        rate_faces = (-area_faces * diffusion_faces * np.diff(field) / np.diff(r)
+                      + 0.5 * (convective_rate[:-1] + convective_rate[1:]))
+
+        r_faces = 0.5 * (r[:-1] + r[1:])
+        rate = np.interp(r, r_faces, rate_faces)
+        rate[0] = 0.0
+        rate[-1] = (rate_faces[-1] + (r[-1] - r_faces[-1])
+                    * (rate_faces[-1] - rate_faces[-2])
+                    / (r_faces[-1] - r_faces[-2]))
+        flux = np.zeros_like(field, dtype=float)
+        np.divide(rate, area, out=flux, where=area != 0.0)
+        flux[0] = 0.0
+        return flux
+
     def compute_diffusive_particle_flux(self,it):
         """
         Computes the coefficient Dn (diffusion) which is used to fill the LHS_density matrices. 
         The coefficient is computed such that the particle flux is
         Gamma = -Dn*dn/dr. Here we assume that advection is zero and that Dn is a constant
         """
-        from scipy.interpolate import CubicSpline
-        
-        r_grid = self.r_grid
-        
         for species in self.list_of_species:
             
             Dn = self.particle_fluxes_info['diffusive']['Dn']
             
-            # n_r = CubicSpline(r_grid,self.N[species][it,:])
             n_r = self.N[species][it,:]
-            # dndr = n_r.derivative()
-            # dndr = dndr(r_grid)
-            dndr = akima_derivative(r_grid,n_r)
             
             self.Dn[species][it,:] = Dn
             
             self.cn[species][it,:] = 0.0
                         
             # this is used in heat flux (Q=-n\chi*dT/dr + convective_fact*T*Gamma_turb)
-            self.Gamma_turb[species][it,:] = -Dn * dndr
+            self.Gamma_turb[species][it,:] = self._compute_flux_on_grid(
+                n_r, self.Dn[species][it,:], self.cn[species][it,:])
             
     def compute_diffusive_advective_particle_flux(self,it):
         """
@@ -1469,10 +1536,6 @@ class PLASMA_SOLVER:
         The coefficient is computed such that the particle flux is
         Gamma = -Dn*dn/dr + cn*n. Dn and cn can be constants or functions of rho
         """
-        from scipy.interpolate import CubicSpline
-        
-        r_grid = self.r_grid
-        
         Dn = self.particle_fluxes_info['diffusive_advective']['Dn']
         cn = self.particle_fluxes_info['diffusive_advective']['cn']
         
@@ -1492,11 +1555,7 @@ class PLASMA_SOLVER:
         
         for species in self.list_of_species:
             
-            # n_r = CubicSpline(r_grid,self.N[species][it,:])
             n_r = self.N[species][it,:]
-            # dndr = n_r.derivative()
-            # dndr = dndr(r_grid)
-            dndr = akima_derivative(r_grid,n_r)
             
             self.Dn[species][it,:] = Dn
             self.cn[species][it,:] = cn
@@ -1505,7 +1564,8 @@ class PLASMA_SOLVER:
             self.cn[species][it,0] = 0.0
                         
             # this is used in heat flux (Q=-n\chi*dT/dr + convective_fact*T*Gamma_turb)
-            self.Gamma_turb[species][it,:] = -Dn * dndr + cn * n_r
+            self.Gamma_turb[species][it,:] = self._compute_flux_on_grid(
+                n_r, self.Dn[species][it,:], self.cn[species][it,:])
             
     def compute_normalized_Dn_cn_rho_aLn_dependent_particle_flux(self,it):
         """
@@ -1550,107 +1610,52 @@ class PLASMA_SOLVER:
             self.cn[species][it,0] = 0.0
                         
             # this is used in heat flux (Q=-n\chi*dT/dr + convective_fact*T*Gamma_turb)
-            dndr = akima_derivative(r_grid,n_r)
-            self.Gamma_turb[species][it,:] = -self.Dn[species][it,:] * dndr + self.cn[species][it,:] * n_r
+            self.Gamma_turb[species][it,:] = self._compute_flux_on_grid(
+                n_r, self.Dn[species][it,:], self.cn[species][it,:])
             
-    def compute_beurskens_heat_flux(self,it):
+    def compute_beurskens_chi(self, species, it, config):
         """
-        Computes the coefficients Dp (diffusion) and cp (convection) of
-        each species according to Beurskens model
+        Computes the diffusivity of a given ion according to Beurskens model.
+        The electron temperature is read from the current plasma profiles.
         """
-        from scipy.interpolate import CubicSpline
-        
-        chi_base = self.heat_fluxes_info['beurskens']['chi_base']
-        chi_electrons = self.heat_fluxes_info['beurskens']['chi_electrons']
-        aLT_critical = self.heat_fluxes_info['beurskens']['aLT_critical']
-        alpha = self.heat_fluxes_info['beurskens']['alpha']
-        stiffness = self.heat_fluxes_info['beurskens']['stiffness']
-        convective_fact = self.heat_fluxes_info['beurskens']['convective_fact']
-        m_ref_species = self.heat_fluxes_info['beurskens']['mass_ref_species']
-        
-        if callable(stiffness) and callable(aLT_critical):
-            stiffness = stiffness(self.rho_grid)
-            aLT_critical = aLT_critical(self.rho_grid)
-        elif isinstance(stiffness, (float, int)) and isinstance(aLT_critical, (float, int)):
-            pass
-        else:
-            raise ValueError('ERROR: stiffnes and aLTcritical can only be a function or integer/float!')
-        
-        chi = {}
-        r_grid = self.r_grid
-        
+        chi_base = self._evaluate_heat_flux_parameter(config['chi_base'], 'chi_base')
+        aLT_critical = self._evaluate_heat_flux_parameter(config['aLT_critical'], 'aLT_critical')
+        alpha = self._evaluate_heat_flux_parameter(config['alpha'], 'alpha')
+        stiffness = self._evaluate_heat_flux_parameter(config['stiffness'], 'stiffness')
+        m_ref_species = config['mass_ref_species']
+
         ## electrons
-        chi['electrons'] = chi_electrons * np.ones(self.Nr)
         T_electrons = self.T['electrons'][it,:]
          
         ## IONS
-        for ion in self.plasma.ion_species:
-            T_ion = self.T[ion][it,:]
-            n_ion = self.N[ion][it,:]
-            
-            # T_polyfit = np.poly1d( np.polyfit(r_grid,T_ion,deg=12) )
-            # dTdr_polyfit = np.poly1d( T_polyfit.deriv() )
-            # dTdr_polyfit = dTdr_polyfit(r_grid)
-            # dTdr = dTdr_polyfit
-            dTdr = polyfit_derivative_fast(r_grid,T_ion,deg=12)
-            
-            a_LT = self.aminor * dTdr / T_ion
-            
-            a_LT_filtered = -a_LT
-            
-            X = a_LT_filtered - aLT_critical
-            
-            chi_turb = stiffness * X * np.heaviside(X,1) * (T_electrons/T_ion)**alpha
-            
-            # gyro-Bohm heat flux
-            Tref = T_ion         # self.T[ref_species][it,:]
-            mref = m_ref_species # self.plasma.mass[ref_species]
-            # nref = self.N[ref_species][it,:] # we cannot use this one, as this poses issue to the impurities
-            nref = n_ion
-            
-            Q_gB = 2.0*np.sqrt(2)*nref*np.sqrt(mref)*(EC*Tref)**2.5 / (EC*self.Bref*self.aminor)**2
-            
-            chi_gB = Q_gB * self.aminor/(n_ion*EC*T_ion)
-            
-            chi_turb = chi_gB * chi_turb
-            
-            chi[ion] = chi_base + chi_turb
-        
-        for species in self.list_of_species:
-            
-            # p_r = CubicSpline(r_grid,self.P[species][it,:])
-            # dpdr = p_r.derivative()
-            p_r = self.P[species][it,:]
-            # dpdr = dpdr(r_grid)
-            dpdr = akima_derivative(r_grid,p_r)
-            # n_r = CubicSpline(r_grid,self.N[species][it,:])
-            # dndr = n_r.derivative()
-            
-            n_r = self.N[species][it,:]
-            # dndr = dndr(r_grid)
-            dndr = akima_derivative(r_grid,n_r)
-            
-            D = chi[species]
-            
-            # save D of ALL subiter
-            self.Dp_keep[species][it].append(np.array(D))
-            
-            # average to smooth-out eventual oscillations
-            D_avg = np.mean(np.array(self.Dp_keep[species][it]), axis=0)
+        T_ion = self.T[species][it,:]
+        n_ion = self.N[species][it,:]
 
-            self.Dp[species][it,:] = D_avg
-            
-            c = (chi[species]/n_r)*dndr + convective_fact*self.Gamma_turb[species][it,:]/n_r
-            c[0] = 0.0
-            
-            # should we also average 'c' ??
-            
-            self.cp[species][it,:] = c
-            
-            # this is for bookeeping
-            self.Q_turb[species][it,:] = -chi[species] * dpdr + p_r*( (chi[species]/n_r)*dndr + convective_fact*self.Gamma_turb[species][it,:]/n_r)
+        if config['aLT_method'] == 'polyfit_der':
+            dTdrho = polyfit_derivative_fast(self.rho_grid, T_ion, deg=12)
+        else:
+            dTdrho = np.gradient(T_ion, self.rho_grid, edge_order=2)
+        a_LT = -dTdrho / T_ion
+
+        X = a_LT - aLT_critical
+
+        chi_turb = stiffness * X * np.heaviside(X,1) * (T_electrons/T_ion)**alpha
+
+        # gyro-Bohm heat flux
+        Tref = T_ion         # self.T[ref_species][it,:]
+        mref = m_ref_species # self.plasma.mass[ref_species]
+        # nref = self.N[ref_species][it,:] # we cannot use this one, as this poses issue to the impurities
+        nref = n_ion
+
+        Q_gB = 2.0*np.sqrt(2)*nref*np.sqrt(mref)*(EC*Tref)**2.5 / (EC*self.Bref*self.aminor)**2
+
+        chi_gB = Q_gB * self.aminor/(n_ion*EC*T_ion)
+
+        chi_turb = chi_gB * chi_turb
+
+        return chi_base + chi_turb
     
-    def initialize_NEO(self, surfaces_k, DKES_coeffs_file, dt_NEO=None, Er_root_type='ion_root', dt_Er_ambipolar=None, n_workers_NEO=1, add_NEO_particle_fluxes=True, add_NEO_heat_fluxes=True):
+    def initialize_NEO(self, surfaces_k, DKES_coeffs_file, dt_NEO=None, Er_root_type='ion_root', dt_Er_ambipolar=None, n_workers_NEO=1, add_NEO_particle_fluxes=True, add_NEO_heat_fluxes=True, Er_min_Vcm=-250.0, Er_max_Vcm=250.0, num_Er_test=501):
         """
         n_workers_NEO controls how call_NEO evaluates the DKES surfaces
         n_workers_NEO=1 (default) evaluates them serially in this process. 
@@ -1662,11 +1667,23 @@ class PLASMA_SOLVER:
         Note this must be OS processes, not threads: PENTA keeps its working
         state in Fortran module-level (SAVE) variables in libpenta.so, which
         are not safe to share across concurrent calls within a single process.
+
+        num_Er_test sets the initial number of Er scan points on each surface
+        (integer >= 2, default 501). PENTA may increase it during root finding.
         """
         from concurrent.futures import ProcessPoolExecutor
         import multiprocessing as mp
         from libstell.libpenta import _init_NEO_worker
+        
+        if not isinstance(num_Er_test, (int, np.integer)) or not 2 <= num_Er_test <= np.iinfo(np.int32).max:
+            raise ValueError('num_Er_test must be an integer larger than 1')
+        
         self.DKES_nuv, self.DKES_Erv, self.DKES_D11, self.DKES_D31, self.DKES_D33, self.dkes_k, self.roa_dkes_k = process_DKES_file(DKES_coeffs_file,surfaces_k)
+
+        if np.any(~np.isfinite(self.roa_dkes_k) | (self.roa_dkes_k <= 0) | (self.roa_dkes_k >= self.rho_max)):
+            raise ValueError(f'DKES surfaces must lie strictly inside the computational domain (0,{self.rho_max})')
+        if self.roa_dkes_k.size < 2 or np.any(np.diff(self.roa_dkes_k) <= 0):
+            raise ValueError('NEO interpolation requires at least two strictly increasing DKES surfaces')
 
         self.Er_root_type = Er_root_type
         self.dt_Er_ambipolar = dt_Er_ambipolar
@@ -1683,6 +1700,10 @@ class PLASMA_SOLVER:
         self.fact_NEO_particle_fluxes = 1.0
         self.fact_NEO_heat_fluxes     = 1.0
         
+        self.Er_min_Vcm = Er_min_Vcm
+        self.Er_max_Vcm = Er_max_Vcm
+        self.num_Er_test = int(num_Er_test)
+        
         if(not add_NEO_particle_fluxes): self.fact_NEO_particle_fluxes = 0.0
         if(not add_NEO_heat_fluxes):     self.fact_NEO_heat_fluxes     = 0.0
 
@@ -1690,16 +1711,20 @@ class PLASMA_SOLVER:
         from libstell.libpenta import _call_PENTA_surface_worker
         t = self.time[it]
 
-        # Search for a new ambipolar Er root at t=0 and every dt_Er_ambipolar
-        at_t_zero = np.isclose(t, 0.0, atol=self.dt/2)
-        if(at_t_zero):
-            look_for_ambipolar = True
-        elif(self.dt_Er_ambipolar is None or it==0):
-            look_for_ambipolar = False
+        # Search for a new ambipolar Er root at it=0 and every dt_Er_ambipolar
+        # If it's a restart, don't look at it=0
+        if(it==0):
+            if(self.restart):
+                look_for_ambipolar = False
+            else:
+                look_for_ambipolar = True
         else:
-            nsteps_per_Er = round(self.dt_Er_ambipolar/self.dt)
-            look_for_ambipolar = (it % nsteps_per_Er == 0)
-
+            if(self.dt_Er_ambipolar is None):
+                look_for_ambipolar = False
+            else:
+                nsteps_per_Er = round(self.dt_Er_ambipolar/self.dt)
+                look_for_ambipolar = (it % nsteps_per_Er == 0)
+            
         # Process kinetic profiles data
         ne, dnedrho = akima_interp(self.rho_grid, self.N['electrons'][it,:], self.roa_dkes_k)
         te, dtedrho = akima_interp(self.rho_grid, self.T['electrons'][it,:], self.roa_dkes_k)
@@ -1718,10 +1743,15 @@ class PLASMA_SOLVER:
         Matom_prof = [self.plasma.mass[ion]    for ion in self.plasma.ion_species]
         Zatom_prof = [self.plasma.Zcharge[ion] for ion in self.plasma.ion_species]
         EparB = np.zeros_like(self.roa_dkes_k)
-        Er_min_Vcm = -250
-        Er_max_Vcm = 250
+        Er_min_Vcm = self.Er_min_Vcm
+        Er_max_Vcm = self.Er_max_Vcm
         bsq = self.Bsq_spline(self.roa_dkes_k)
-        Er_k, _ = akima_interp(self.rho_grid, self.Er[it,:], self.roa_dkes_k)
+        # Initialize from the solver grid once (including restart profiles).
+        # Reuse native surface values to avoid repeated interpolation drift.
+        if it == 0:
+            Er_k, _ = akima_interp(self.rho_grid, self.Er[it,:], self.roa_dkes_k)
+        else:
+            Er_k = self.Er_dkes
 
         # Placeholders -- their values don't really matter
         btheta = np.zeros_like(self.roa_dkes_k)
@@ -1731,38 +1761,29 @@ class PLASMA_SOLVER:
         chip = np.zeros_like(self.roa_dkes_k)
         vp = np.zeros_like(self.roa_dkes_k)
 
+        # Gather surface outputs before interpolating in either execution mode.
+        tasks = [
+            (Matom_prof, Zatom_prof,
+             ne[k], dnedrho[k], te[k], dtedrho[k], ni[k,:], dnidrho[k,:], ti[k,:], dtidrho[k,:],
+             self.aminor, self.Rmajor, vp[k], chip[k], phip[k], iota[k], btheta[k], bzeta[k], bsq[k],
+             int(self.dkes_k[k]), self.roa_dkes_k[k],
+             self.DKES_nuv, self.DKES_Erv, self.DKES_D11[k,:,:], self.DKES_D31[k,:,:], self.DKES_D33[k,:,:],
+             Er_min_Vcm, Er_max_Vcm, EparB[k], Er_k[k], self.Er_root_type, look_for_ambipolar, self.num_Er_test)
+            for k in range(ns_dkes)
+        ]
         if(self.neo_pool is None):
-            # Serial: call_PENTA loops over all ns_dkes surfaces and
-            # interpolates onto self.rho_grid in one shot.
-            self.Er[it,:], Dn_out, cn_out, Dp_out, cp_out = self.libPenta.call_PENTA(
-                Matom_prof, Zatom_prof,
-                ne, dnedrho, te, dtedrho, ni, dnidrho, ti, dtidrho,
-                self.aminor, self.Rmajor, vp, chip, phip, iota, btheta, bzeta, bsq,
-                self.dkes_k, self.roa_dkes_k,
-                self.DKES_nuv, self.DKES_Erv, self.DKES_D11, self.DKES_D31, self.DKES_D33,
-                Er_min_Vcm, Er_max_Vcm, EparB, Er_k, self.Er_root_type, look_for_ambipolar,
-                self.rho_grid)
+            results = [self.libPenta.call_PENTA_surface(*task) for task in tasks]
         else:
-            # Parallel: spread the ns_dkes independent surface calculations
-            # across the persistent process pool created in initialize_NEO.
-            tasks = [
-                (Matom_prof, Zatom_prof,
-                 ne[k], dnedrho[k], te[k], dtedrho[k], ni[k,:], dnidrho[k,:], ti[k,:], dtidrho[k,:],
-                 self.aminor, self.Rmajor, vp[k], chip[k], phip[k], iota[k], btheta[k], bzeta[k], bsq[k],
-                 int(self.dkes_k[k]), self.roa_dkes_k[k],
-                 self.DKES_nuv, self.DKES_Erv, self.DKES_D11[k,:,:], self.DKES_D31[k,:,:], self.DKES_D33[k,:,:],
-                 Er_min_Vcm, Er_max_Vcm, EparB[k], Er_k[k], self.Er_root_type, look_for_ambipolar)
-                for k in range(ns_dkes)
-                    ]
             results = list(self.neo_pool.map(_call_PENTA_surface_worker, tasks))
-            Er_PENTA = np.array([r[1] for r in results])
-            Dn_PENTA = np.array([r[2] for r in results]).T
-            cn_PENTA = np.array([r[3] for r in results]).T
-            Dp_PENTA = np.array([r[4] for r in results]).T
-            cp_PENTA = np.array([r[5] for r in results]).T
 
-            self.Er[it,:], Dn_out, cn_out, Dp_out, cp_out = self.libPenta.call_PENTA_interpolate(
-                self.roa_dkes_k, Er_PENTA, Dn_PENTA, cn_PENTA, Dp_PENTA, cp_PENTA, self.rho_grid)
+        self.Er_dkes = np.array([r[1] for r in results])
+        Dn_PENTA = np.array([r[2] for r in results]).T
+        cn_PENTA = np.array([r[3] for r in results]).T
+        Dp_PENTA = np.array([r[4] for r in results]).T
+        cp_PENTA = np.array([r[5] for r in results]).T
+
+        self.Er[it,:], Dn_out, cn_out, Dp_out, cp_out = self.libPenta.call_PENTA_interpolate(
+            self.roa_dkes_k, self.Er_dkes, Dn_PENTA, cn_PENTA, Dp_PENTA, cp_PENTA, self.rho_grid)
 
         # Assign transport coefficients
         for isp, species in enumerate(self.list_of_species):
@@ -1777,11 +1798,9 @@ class PLASMA_SOLVER:
             # vector(Gamma_NEO)\cdot\nabla_r := -Dn_NEO*dn/dr + cn_NEO*n
             n = self.N[species][it,:]
             p = self.P[species][it,:]
-            dndr = akima_derivative(self.r_grid,n)
-            dpdr = akima_derivative(self.r_grid,p)
             #
-            self.Gamma_NEO[species][it,:] = -Dn_out[isp,:]*dndr + cn_out[isp,:]*n
-            self.Q_NEO[species][it,:]     = -Dp_out[isp,:]*dpdr + cp_out[isp,:]*p
+            self.Gamma_NEO[species][it,:] = self._compute_flux_on_grid(n, Dn_out[isp,:], cn_out[isp,:])
+            self.Q_NEO[species][it,:] = self._compute_flux_on_grid(p, Dp_out[isp,:], cp_out[isp,:])
     
     def set_NEO_coefficients_from_previous(self,it):
         """ Sets NEO transport coefficients at current it equal to previous it """
@@ -1793,8 +1812,10 @@ class PLASMA_SOLVER:
             self.cp_NEO[species][it,:] = self.cp_NEO[species][it-1,:]
             
         for species in self.list_of_species:
-            self.Gamma_NEO[species][it,:] = self.Gamma_NEO[species][it-1,:]
-            self.Q_NEO[species][it,:] = self.Q_NEO[species][it-1,:]
+            self.Gamma_NEO[species][it,:] = self._compute_flux_on_grid(
+                self.N[species][it,:], self.Dn_NEO[species][it,:], self.cn_NEO[species][it,:])
+            self.Q_NEO[species][it,:] = self._compute_flux_on_grid(
+                self.P[species][it,:], self.Dp_NEO[species][it,:], self.cp_NEO[species][it,:])
         
     def add_NEO_transport_coefficients(self,it):
         """ Adds NEO transport coefficients to Dp,cp,Dn,cn """
@@ -1817,7 +1838,7 @@ class PLASMA_SOLVER:
                 continue
             
             RHS_vector = self.N[species][it-1,:] + self.dt*self.get_explicit_particle_sources(species,it)
-            # apply BC
+            # Apply Dirichlet BC
             RHS_vector[-1] = self.edge_density_BC[species]
             
             # get LHS matrix
@@ -1862,7 +1883,7 @@ class PLASMA_SOLVER:
         for species in self.list_of_species:
         
             g = self.P[species][it-1,:] + (2./3)*self.dt*self.get_explicit_energy_sources(species,it)
-            # apply edge Dirichlet BC
+            # Apply Dirichlet BC
             g[-1] = self.edge_pressure_BC[species]
             
             RHS_vector.append(g)
@@ -1882,7 +1903,7 @@ class PLASMA_SOLVER:
             self.T[species][it,:] = self.P[species][it,:] / (EC*self.N[species][it,:])
             
             k = k+Nr
-            
+
         return press
           
     def get_explicit_particle_sources(self,species,it):
@@ -1894,16 +1915,17 @@ class PLASMA_SOLVER:
         return explicit_source
     
     def get_explicit_energy_sources(self,species,it):
-        """Returns 1D array with explicit energy sources"""
+        """Returns explicit RHS sources, excluding the implicit heat-exchange diagnostic."""
         explicit_source = 0.0
         for source_type in self.explicit_energy_sources[species]:
+            if source_type == 'Coll_Heat_Exchange':
+                continue
             explicit_source += self.explicit_energy_sources[species][source_type][it,:]
             
         return explicit_source
     
     def get_LHS_density(self,species,it):
         """Updates LHS density sparse matrix and returns it"""
-        from scipy.sparse import diags
         
         dr = self.dr
         Vp = self.dVdr
@@ -1923,7 +1945,7 @@ class PLASMA_SOLVER:
         main = np.zeros(Nr)
         upper = np.zeros(Nr-1)
         
-        ## 0<r<a (inner grid, no boundary points)
+        ## 0 < rho < rho_max (inner grid, no boundary points)
         Dn_plus = (Dn[2:]+Dn[1:-1]) / 2
         Dn_minus = (Dn[0:-2]+Dn[1:-1]) / 2
         
@@ -1944,7 +1966,7 @@ class PLASMA_SOLVER:
         main[0] = 1.0 + dt*( 4*Dn[0]/dr**2 + 2*cn[1]/dr )
         upper[0] = -4*dt*Dn[0]/dr**2
                 
-        ## r=a
+        ## rho=rho_max: Dirichlet boundary condition
         main[-1] = 1.0
         lower[-1] = 0.0
         
@@ -1959,8 +1981,7 @@ class PLASMA_SOLVER:
     def get_LHS_pressure(self,it):
         """Updates LHS pressure sparse matrix and returns it"""
 
-        drho = self.drho
-        dr = self.aminor * drho
+        dr = self.dr
         Vp = self.dVdr
         Nr = self.Nr
         num_species = len(self.list_of_species)
@@ -1985,7 +2006,7 @@ class PLASMA_SOLVER:
             ############### COMPUTE LHS ################
             ############################################
             
-            ## 0<r<a (inner grid, no boundary points)
+            ## 0<r<aminor*rho_max (inner grid, no boundary points)
             Dp_plus = (Dp[2:]+Dp[1:-1]) / 2
             Dp_minus = (Dp[0:-2]+Dp[1:-1]) / 2
             
@@ -2016,8 +2037,8 @@ class PLASMA_SOLVER:
         if hasattr(self, "solve_coll_heat_exchange") and self.solve_coll_heat_exchange:
             LHS = LHS - dt_fact*self.get_collisionalHeatExchange(it)
         
-        # impose Dirichlet boundary condition
-        # indices of to seto to zero (end of each species block)
+        # Impose Dirichlet BC at rho=rho_max for every species.
+        # Fix the last row of each species block, including source couplings.
         rows_to_fix = np.arange(Nr - 1, num_species * Nr, Nr)
         # Efficiently zero out rows
         for row in rows_to_fix:
@@ -2095,6 +2116,12 @@ class PLASMA_SOLVER:
         # Add aux_B matrix
         W_s1_s2[np.arange(num_species), np.arange(num_species), :] -= np.sum(aux_B, axis=1)
 
+        # Store heat exchange for each species; pressure already includes the eV-to-J factor.
+        P_arr = np.stack([self.P[s][it,:] for s in self.list_of_species])
+        heat_exchange = np.einsum('ijr,jr->ir', W_s1_s2, P_arr)
+        for ispecies, species in enumerate(self.list_of_species):
+            self.explicit_energy_sources[species]['Coll_Heat_Exchange'][it,:] = heat_exchange[ispecies]
+
         # W_out matrix
         
         # W_out = np.zeros((num_species*self.Nr,num_species*self.Nr))
@@ -2157,12 +2184,14 @@ class PLASMA_SOLVER:
         if hasattr(self,'iota23'):
             saved_class.iota2o3 = self.iota23
         
-        # only save at minimum every dt=dt_save
+        # Sample every freq steps and always include the final state.
         freq = max(1, round(dt_save / self.dt))
-        sl = slice(0, None, freq)  # defines the slice once
+        sl = np.arange(0, len(self.time), freq)
+        if sl[-1] != len(self.time) - 1:
+            sl = np.append(sl, len(self.time) - 1)
 
         saved_class.time = self.time[sl]
-        saved_class.Nt = len(self.time[sl])
+        saved_class.Nt = len(sl)
 
         for attr in ('N','T','Dn','cn','Dp','cp','Q_NEO','Q_turb','Gamma_NEO','Gamma_turb'):
             setattr(saved_class, attr, {})
@@ -2216,7 +2245,7 @@ class PLASMA_SOLVER:
         joblib.dump(saved_class, output_filename)
         
 def merge_output_files(*output_files,concatenated_file=None):
-    """ Merges sequential joblib output files into a single one. 
+    """ Merges sequential joblib output files with exactly matching rho grids into a single one.
     Returns concatenated class and only saves concatenated joblib file if concatenated_file is not None"""
     from types import SimpleNamespace
     import joblib
@@ -2271,6 +2300,9 @@ def merge_output_files(*output_files,concatenated_file=None):
         # -------------------------------
         # (1) Check invariant attributes
         # -------------------------------
+        if not np.array_equal(ref_solver.rho_grid, solver.rho_grid):
+            raise ValueError('Cannot merge output files with different rho grids (same Nr and all rho coordinates required)')
+
         for attr in GRID_ATTRS:
             check_same(attr, getattr(ref_solver, attr), getattr(solver, attr))
 
@@ -2718,7 +2750,7 @@ def polyfit_derivative_fast(x, y, deg):
 def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_array, dVdrho,
                             C_drift=0.00, injection_side='LFS',
                             rho_solid_kg_m3=200.0, atomic_mass_amu=2.014, L_over_D=0.9,
-                            output_time=False):
+                            output_time=False, rho_vs_chord=None):
     """
     Simulates a cylindrical pellet injection including full trans-axis flight,
     custom material properties, and cross-field plasmoid drift.
@@ -2733,8 +2765,10 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
 
     With distance x = v_pel*t and u = rp**(5/3), the solved equation is
     du/dx = -(5/3)*(K/v_pel)*ne(rho(x))**(1/3)*Te(rho(x))**1.64,
-    where rho(x) = abs(1-x/aminor). Integration stops at burnout (u=0)
-    or the opposite edge (x=2*aminor). Interval inventory losses are
+    where by default rho(x) = abs(1-x/aminor). An optional rho_vs_chord
+    interpolator instead supplies rho(x) and the flight length from its
+    domain. Integration stops at burnout (u=0) or the LCFS exit.
+    Interval inventory losses are
     deposited at their shifted midpoints and accumulated in radial bins.
     Each count is divided by its shell volume, integral(dVdrho d rho),
     using a piecewise-linear interpolant of dVdrho (with linear
@@ -2757,6 +2791,13 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
     atomic_mass_amu  : float, Atomic mass of the fuel species (default: 2.014 for Deuterium)
     L_over_D         : float, Constant Length / Diameter (default: 0.9)
     output_time      : bool, Also return full-ablation time if True (default: False)
+    rho_vs_chord     : optional 1D interpolator, rho as a function of distance
+                        traveled in meters from LCFS entry. Must expose an
+                        increasing .x knot array from 0 to the LCFS exit,
+                        return rho in [0,1], and have rho=1 at both endpoints.
+                        For example, VMEC.get_rho_vs_straight_path(theta,phi).
+                        None retains the diameter path of length 2*aminor.
+                        injection_side affects only drift for a custom path.
 
     Returns:
     --------
@@ -2813,26 +2854,49 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
     ne_func = interp1d(roa_sorted, ne_input[idx_sort], bounds_error=False, fill_value="extrapolate")
     te_func = interp1d(roa_sorted, te_input[idx_sort], bounds_error=False, fill_value="extrapolate")
 
+    # The interpolator domain defines the physical entry-to-exit distance.
+    if rho_vs_chord is None:
+        chord_exit = 2.0 * aminor
+        x_eval = np.linspace(0.0, chord_exit, 2000)
+
+        def rho_on_chord(x):
+            return np.clip(np.abs(1.0 - np.asarray(x) / aminor), 0.0, 1.0)
+    else:
+        if not callable(rho_vs_chord):
+            raise ValueError('rho_vs_chord must be a callable 1D interpolator')
+        knots = np.asarray(getattr(rho_vs_chord, 'x', []), dtype=float)
+        if (knots.ndim != 1 or knots.size < 2 or not np.all(np.isfinite(knots))
+                or knots[0] != 0.0 or np.any(np.diff(knots) <= 0)):
+            raise ValueError('rho_vs_chord.x must be an increasing finite grid from 0 to the LCFS exit')
+        chord_exit = float(knots[-1])
+        x_eval = np.unique(np.r_[np.linspace(0.0, chord_exit, 2000), knots])
+
+        def rho_on_chord(x):
+            rho = np.asarray(rho_vs_chord(x), dtype=float)
+            if (rho.shape != np.asarray(x).shape or not np.all(np.isfinite(rho))
+                    or np.any((rho < -1e-10) | (rho > 1.0 + 1e-10))):
+                raise ValueError('rho_vs_chord must return finite rho values in [0, 1] with the input shape')
+            return np.clip(rho, 0.0, 1.0)
+
+        rho_eval = rho_on_chord(x_eval)
+        if not np.allclose(rho_eval[[0, -1]], 1.0, rtol=0.0, atol=1e-8):
+            raise ValueError('rho_vs_chord must start and end on the LCFS (rho=1)')
+        chord_turn = x_eval[np.argmin(rho_eval)]
+
     # 3. ODE Solution (u = rp^(5/3))
     u0 = [(rp0_mm / 1000.0)**(5.0 / 3.0)]
 
     def pellet_ode(x, u):
         # Continue the smooth transformed RHS through zero so the terminal
         # event can locate burnout without a discontinuity in the RHS.
-        if injection_side.upper() == 'HFS':
-            X_geom = -1.0 + (x / aminor)
-        else:
-            X_geom = 1.0 - (x / aminor)
-
-        roa = np.clip(np.abs(X_geom), 0.0, 1.0)
+        roa = rho_on_chord(x)
         return [- (5.0 / 3.0) * (CRP_SI_KEV / v_pel_ms) * (ne_func(roa)**(1.0 / 3.0)) * (te_func(roa)**1.64)]
 
     def burnout_event(x, u): return u[0]
     burnout_event.terminal = True
     burnout_event.direction = -1
 
-    x_eval = np.linspace(0.0, 2.0 * aminor, 2000)
-    sol = solve_ivp(pellet_ode, (0.0, 2.0 * aminor), u0, t_eval=x_eval, events=burnout_event, rtol=1e-7, atol=1e-9)
+    sol = solve_ivp(pellet_ode, (0.0, chord_exit), u0, t_eval=x_eval, events=burnout_event, rtol=1e-7, atol=1e-9)
 
     if not sol.success:
         raise RuntimeError(f'Pellet ablation integration failed: {sol.message}')
@@ -2860,7 +2924,10 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
     u_mid = 0.5 * (u_steps[:-1] + u_steps[1:])
     rp_m_mid = np.maximum(u_mid, 0.0)**(3.0 / 5.0)
 
-    if injection_side.upper() == 'HFS':
+    if rho_vs_chord is not None:
+        launch_sign = -1.0 if injection_side.upper() == 'HFS' else 1.0
+        X_geom_mid = launch_sign * np.where(x_mid <= chord_turn, 1.0, -1.0) * rho_on_chord(x_mid)
+    elif injection_side.upper() == 'HFS':
         X_geom_mid = -1.0 + (x_mid / aminor)
     else:
         X_geom_mid = 1.0 - (x_mid / aminor)
@@ -2893,4 +2960,4 @@ def run_pellet_simulation(rp0_mm, v_pel_ms, ne_array, te_keV_array, aminor, roa_
 # Main routine
 if __name__=="__main__":
     import sys
-    sys.exit(0)      
+    sys.exit(0)

@@ -43,7 +43,7 @@ MODULE thrift_plasma_solver_mod
     TYPE(EZspline1_r8), PRIVATE :: P_spline, fast_alphas_spl
     TYPE(EZspline2_r8), DIMENSION(:), ALLOCATABLE, PRIVATE :: chi_normalized_splines
     TYPE(EZspline1_r8), DIMENSION(:), ALLOCATABLE, PRIVATE :: cn_normalized_splines
-    TYPE(EZspline1_r8) :: Er_spline
+    REAL(rprec), DIMENSION(:), ALLOCATABLE :: Er_dkes_previous
     INTEGER, PRIVATE :: subiter
     CHARACTER(len=20), DIMENSION(:), ALLOCATABLE :: list_of_species
     ! Init (when initial profiles read from file)
@@ -306,10 +306,14 @@ MODULE thrift_plasma_solver_mod
         ierr_mpi = 0
 
         ! Plasma spatial grid (rho and r)
+        IF (.NOT. (rho_edge_plasma_solver > 0.0_rprec .AND. rho_edge_plasma_solver <= 1.0_rprec)) THEN
+            STOP 'ERROR: rho_edge_plasma_solver must satisfy 0 < rho_edge_plasma_solver <= 1'
+        END IF
         ALLOCATE(rho_plasma_grid(Nr_plasma_solver))
         ALLOCATE(r_plasma_grid(Nt_total_plasma_solver,Nr_plasma_solver))
         !
-        FORALL(i = 1:Nr_plasma_solver)  rho_plasma_grid(i)  = DBLE(i-1)/DBLE(Nr_plasma_solver-1)
+        FORALL(i = 1:Nr_plasma_solver) rho_plasma_grid(i) = &
+            rho_edge_plasma_solver * DBLE(i-1)/DBLE(Nr_plasma_solver-1)
         !
         drho_plasma_solver = rho_plasma_grid(2) - rho_plasma_grid(1)
 
@@ -530,11 +534,6 @@ MODULE thrift_plasma_solver_mod
         IF (ier /= 0) CALL handle_err(EZSPLINE_ERR,'init: plasma splines',ier)
         fast_alphas_spl%x1 = rho_plasma_grid
         fast_alphas_spl%isHermite = 1
-        !
-        CALL EZspline_init(Er_spline,Nr_plasma_solver,bcs0,ier)
-        IF (ier /= 0) CALL handle_err(EZSPLINE_ERR,'init: Er spline',ier)
-        Er_spline%x1 = rho_plasma_grid
-        Er_spline%isHermite = 1
 
         IF (lverb) WRITE(6,*) 'Splines Allocated!'
 
@@ -812,33 +811,40 @@ MODULE thrift_plasma_solver_mod
     END SUBROUTINE
 
     SUBROUTINE get_RHS_pressure(RHS_pressure)
-        USE fusion_mod, ONLY : BREMSSTRAHLUNG_POWER, ALPHA_POWER
+        USE fusion_mod, ONLY : BREMSSTRAHLUNG_POWER, MAVRIN_COOLING_RATE, ALPHA_POWER
         IMPLICIT NONE
         REAL(rprec), DIMENSION(:), INTENT(INOUT) :: RHS_pressure
         INTEGER :: Nr, ir, iion, offset, Zi, iD, iT
         REAL(rprec) :: rho, t, explicit_source, n_previous, T_previous, p_previous
         REAL(rprec) :: ni, ne, Te, nD, nT, TD, TT
-        REAL(rprec), DIMENSION(:), ALLOCATABLE :: SB, S_alpha
+        REAL(rprec), DIMENSION(:), ALLOCATABLE :: S_radiation, S_alpha
 
         Nr = Nr_plasma_solver
 
         t = time_plasma_grid(mytimestep_plasma_solver)
 
-        ALLOCATE(SB(Nr),S_alpha(Nr))
+        ALLOCATE(S_radiation(Nr),S_alpha(Nr))
 
-        ! Bremsstrahlung power
-        SB = 0.0_rprec
-        DO iion=1,nion_prof
-            Zi = Zatom_prof(iion)
-            DO ir=1,Nr_plasma_solver
-                ni = plasma_N(1+iion,ir)
-                ne = plasma_N(1,ir)
-                Te = plasma_T(1,ir)
-                SB(ir) = SB(ir) + BREMSSTRAHLUNG_POWER(Zi,ni,ne,Te)
+        ! Radiation power density (Mavrin includes bremsstrahlung).
+        S_radiation = 0.0_rprec
+        IF (add_Bremsstrahlung .OR. add_all_radiations) THEN
+            DO iion=1,nion_prof
+                Zi = Zatom_prof(iion)
+                DO ir=1,Nr
+                    ni = plasma_N(1+iion,ir)
+                    ne = plasma_N(1,ir)
+                    Te = plasma_T(1,ir)
+                    IF (add_Bremsstrahlung .OR. Zi == 1) THEN
+                        ! Mavrin has no fit for hydrogen isotopes.
+                        S_radiation(ir) = S_radiation(ir) + BREMSSTRAHLUNG_POWER(Zi,ni,ne,Te)
+                    ELSE IF (add_all_radiations) THEN
+                        S_radiation(ir) = S_radiation(ir) + ne*ni*MAVRIN_COOLING_RATE(Zi,Te)
+                    END IF
+                END DO
             END DO
-        END DO
+        END IF
         ! Bookkeeping
-        S_radiated_power(mytimestep_plasma_solver,:) = SB
+        S_radiated_power(mytimestep_plasma_solver,:) = S_radiation
 
         ! Alpha power 
         S_alpha = 0.0_rprec
@@ -864,8 +870,8 @@ MODULE thrift_plasma_solver_mod
             rho = rho_plasma_grid(ir)
             ! Add external source
             explicit_source = S_energy_ext(1,mytimestep_plasma_solver,ir)
-            ! Add Bremsstrahlung
-            explicit_source = explicit_source - SB(ir)
+            ! Subtract radiated power
+            explicit_source = explicit_source - S_radiation(ir)
             ! Add alpha power
             explicit_source = explicit_source + S_alpha(ir)*frac_alpha_heating(1)
             !
@@ -900,7 +906,7 @@ MODULE thrift_plasma_solver_mod
             S_alpha_power(1+iion,mytimestep_plasma_solver,:) = S_alpha(:)*frac_alpha_heating(iion+1)
         END DO
         
-        DEALLOCATE(SB,S_alpha)
+        DEALLOCATE(S_radiation,S_alpha)
 
         RETURN
     END SUBROUTINE get_RHS_pressure
@@ -943,9 +949,6 @@ MODULE thrift_plasma_solver_mod
         ! Fast Alphas Density
         CALL EZspline_setup(fast_alphas_spl,N_fast_alphas(mytimestep_plasma_solver,:),ier,EXACT_DIM=.true.)
 
-        ! Er
-        CALL EZspline_setup(Er_spline,plasma_Er(mytimestep_plasma_solver,:),ier,EXACT_DIM=.true.)
-        
         RETURN
 
     END SUBROUTINE update_splines
@@ -978,9 +981,11 @@ MODULE thrift_plasma_solver_mod
     END SUBROUTINE update_equilibrium_vars
 
     SUBROUTINE set_initial_profiles
+        USE thrift_equil, ONLY: ns_eq
         IMPLICIT NONE
-        INTEGER :: i, j, ier, Nr_restart, k
+        INTEGER :: i, j, ier, Nr_restart, k, ns_dkes
         INTEGER :: bcs0(2)
+        REAL(rprec), ALLOCATABLE :: rho_dkes(:)
         TYPE(EZspline1_r8) :: spline_restart, spline_init
         bcs0=(/ 0, 0/)
 
@@ -988,6 +993,7 @@ MODULE thrift_plasma_solver_mod
         IF( trim(init_profiles_type) == 'read_from_file' .AND. lrestart_from_file) THEN
             STOP 'Cannot use init profiles from file and restart at same time!'
         END IF
+        plasma_Er(1,:) = 0.0_rprec
         !
         IF(lrestart_from_file) THEN
             ! Interpolate DENS_RESTART and TEMP_RESTART into plasma_solver grid
@@ -1019,6 +1025,15 @@ MODULE thrift_plasma_solver_mod
             CALL EZspline_setup(spline_restart,ER_RESTART(:),ier,EXACT_DIM=.true.)
             IF (ier /= 0) CALL handle_err(EZSPLINE_ERR,'setup: restart Er spline',ier)
             CALL EZspline_interp(spline_restart,Nr_plasma_solver,rho_plasma_grid,plasma_Er(1,:),ier)
+            IF (ier /= 0) CALL handle_err(EZSPLINE_ERR,'interpolating: restart plasma Er',ier)
+            IF (bootstrap_type == 'dkespenta') THEN
+                ! Cache the full-radius restart field directly on the fixed DKES surfaces.
+                ns_dkes = COUNT(DKES_K > 0)
+                ALLOCATE(rho_dkes(ns_dkes),Er_dkes_previous(ns_dkes))
+                rho_dkes = SQRT(DBLE(DKES_K(1:ns_dkes)-1)/DBLE(ns_eq-1))
+                CALL EZspline_interp(spline_restart,ns_dkes,rho_dkes,Er_dkes_previous,ier)
+                IF (ier /= 0) CALL handle_err(EZSPLINE_ERR,'interpolating: restart DKES Er',ier)
+            END IF
             !
             CALL EZspline_free(spline_restart,ier)
         ELSEIF(trim(init_profiles_type) == 'read_from_file' ) THEN
@@ -1504,7 +1519,7 @@ MODULE thrift_plasma_solver_mod
         ! Ion database
         REAL(rprec), PARAMETER :: DA = 1.66053906660E-27
         CHARACTER(len=10), PARAMETER :: names(*) = [ &
-            'hydrogen  ', 'deuterium ', 'tritium   ', 'helium3   ', 'helium4   ','neon      ', 'tungsten74' ]
+            'hydrogen  ', 'deuterium ', 'tritium   ', 'helium3   ', 'helium4   ','neon      ', 'tungsten  ' ]
         REAL(rprec), PARAMETER :: mass_database(*) = [ &
             1.007276466621_rprec, 2.01410177811_rprec, 3.01604928_rprec, &
             3.0160293_rprec, 4.002603254_rprec, 20.1797_rprec, 183.84_rprec ]

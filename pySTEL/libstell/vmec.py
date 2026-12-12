@@ -1501,6 +1501,169 @@ class VMEC(FourierRep):
         
 		return R,Z
 
+	def get_rho_vs_straight_path(self,theta,phi,target_point=None,make_plot=False,ax=None):
+		"""Return rho along a straight path from the LCFS through a target point.
+
+		The path starts on the LCFS at VMEC poloidal angle ``theta`` and
+		cylindrical toroidal angle ``phi`` (both in radians). It passes through
+		``target_point=[R,Z]`` in meters at the same phi and continues to the
+		first LCFS exit. If target_point is None, use the magnetic axis.
+		The target sets the direction, not the end of the path.
+
+		Parameters
+		----------
+		theta, phi : float
+			Poloidal launch angle and cylindrical toroidal angle in radians.
+		target_point : array-like of shape (2,), optional
+			Target coordinates [R,Z] in meters. Defaults to the magnetic axis.
+		make_plot : bool, optional
+			Show flux surfaces and rho along the chord in a new two-panel
+			figure when ax is None. Defaults to False.
+		ax : matplotlib.axes.Axes, optional
+			Draw flux surfaces and the straight chord on this axes, regardless
+			of make_plot, with the legend outside its right edge. No figure is
+			created and plt.show() is not called; the caller controls layout
+			and display.
+
+		Returns
+		-------
+		rho_vs_chord : scipy.interpolate.interp1d
+			Piecewise-linear rho = sqrt(s) as a function of distance in meters
+			from LCFS entry. Its ``x`` knots include entry (0), flux-surface
+			crossings and exit (``x[-1]``). Evaluation outside the
+			plasma chord raises ValueError.
+		"""
+		import numpy as np
+		from scipy.interpolate import interp1d, LinearNDInterpolator
+		from scipy.optimize import brentq
+
+		if not np.isscalar(theta) or not np.isscalar(phi) or not np.all(np.isfinite([theta,phi])):
+			raise ValueError('theta and phi must be finite scalar angles in radians')
+		if self.ns < 2:
+			raise ValueError('At least two VMEC flux surfaces are required')
+		theta = float(theta) % (2.0*np.pi)
+		phi = float(phi)
+		R,Z = self.get_RZ_coordinates(phi,theta)
+		launch = np.array([R[-1,0,0],Z[-1,0,0]])
+		axis = np.array([R[0,0,0],Z[0,0,0]])
+		axis_chord = np.linalg.norm(axis-launch)
+		if not np.isfinite(axis_chord) or axis_chord <= 0:
+			raise ValueError('The LCFS launch point must differ from the magnetic axis')
+		target = axis if target_point is None else np.asarray(target_point,dtype=float)
+		if target.shape != (2,) or not np.all(np.isfinite(target)):
+			raise ValueError('target_point must contain two finite coordinates [R,Z] in meters')
+		target_distance = np.linalg.norm(target-launch)
+		if target_distance <= 0:
+			raise ValueError('target_point must differ from the LCFS launch point')
+		direction = (target-launch)/target_distance
+		normal = np.array([-direction[1],direction[0]])
+
+		# Bracket intersections on each flux surface, then refine on its
+		# Fourier representation rather than approximating it by a polygon.
+		ntheta = max(720,16*int(np.max(np.abs(self.xm))))
+		angles = np.linspace(theta,theta+2.0*np.pi,ntheta+1)
+		R,Z = self.get_RZ_coordinates(phi,angles)
+		side = (R[:,:,0]-launch[0])*normal[0] + (Z[:,:,0]-launch[1])*normal[1]
+		tol = 1.0e-10*axis_chord
+		phi_grid = np.array([[phi]])
+
+		def surface_point(i,angle):
+			angle_grid = np.array([[angle]])
+			r = self.cfunct(angle_grid,phi_grid,self.rmnc[i:i+1],self.xm,self.xn)
+			z = self.sfunct(angle_grid,phi_grid,self.zmns[i:i+1],self.xm,self.xn)
+			if self.iasym == 1:
+				r += self.sfunct(angle_grid,phi_grid,self.rmns[i:i+1],self.xm,self.xn)
+				z += self.cfunct(angle_grid,phi_grid,self.zmnc[i:i+1],self.xm,self.xn)
+			return np.array([r[0,0,0],z[0,0,0]])
+
+		# Check the local inward direction, also for non-convex cross sections.
+		r_boundary,z_boundary = R[-1,:,0],Z[-1,:,0]
+		area = np.sum(r_boundary[:-1]*z_boundary[1:]-r_boundary[1:]*z_boundary[:-1])
+		tangent = surface_point(self.ns-1,theta+1e-5)-surface_point(self.ns-1,theta-1e-5)
+		inward = np.sign(area)*np.array([-tangent[1],tangent[0]])
+		if np.dot(direction,inward) <= 0:
+			raise ValueError('target_point must direct the path into the LCFS')
+
+		chords = [0.0]
+		rhos = [1.0]
+		axis_on_path = abs(np.dot(axis-launch,normal)) <= tol
+		axis_projection = float(np.dot(axis-launch,direction))
+		if axis_on_path and axis_projection > tol:
+			chords.append(axis_projection)
+			rhos.append(0.0)
+		exits = []
+		for i in range(1,self.ns):
+			roots = list(angles[np.abs(side[i]) <= tol])
+			crossings = ((side[i,:-1]*side[i,1:] < 0)
+				& (np.abs(side[i,:-1]) > tol) & (np.abs(side[i,1:]) > tol))
+			for j in np.flatnonzero(crossings):
+				root = brentq(lambda angle: np.dot(surface_point(i,angle)-launch,normal),
+					angles[j],angles[j+1])
+				roots.append(root)
+			for root in roots:
+				chord = float(np.dot(surface_point(i,root)-launch,direction))
+				if chord > tol:
+					chords.append(chord)
+					rhos.append(np.sqrt(i/(self.ns-1)))
+					if i == self.ns-1:
+						exits.append(chord)
+		if not exits:
+			raise ValueError('Could not find the LCFS exit along the straight path')
+		chord_exit = min(exits)
+		# For a chord missing the axis, surface crossings alone do not resolve
+		# closest approach. Sample rho on the chord using the R,Z surface mesh
+		# (at most half-degree poloidal spacing), retaining exact crossings too.
+		if not axis_on_path:
+			points = np.column_stack((R[:,:,0].ravel(),Z[:,:,0].ravel()))
+			rho_grid = np.broadcast_to(np.sqrt(np.linspace(0,1,self.ns))[:,None],R.shape[:2])
+			points = np.vstack((points,launch,launch+chord_exit*direction))
+			values = np.r_[rho_grid.ravel(),1.0,1.0]
+			rho_RZ = LinearNDInterpolator(points,values)
+			samples = np.linspace(0.0,chord_exit,2000)[1:-1]
+			rho_samples = rho_RZ(launch[None,:]+samples[:,None]*direction)
+			if not np.all(np.isfinite(rho_samples)):
+				raise ValueError('Could not interpolate flux radius along the straight path')
+			chords.extend(samples)
+			rhos.extend(rho_samples)
+		# Retain only the first continuous passage through the plasma; strongly
+		# concave boundaries can intersect an axis-aimed line more than twice.
+		order = np.argsort(chords)
+		chords = np.asarray(chords)[order]
+		rhos = np.asarray(rhos)[order]
+		keep = (chords <= chord_exit) & np.r_[True,np.diff(chords) > tol]
+		rho_vs_chord = interp1d(chords[keep],rhos[keep],kind='linear',bounds_error=True,
+			assume_sorted=True)
+		standalone_plot = make_plot and ax is None
+		if make_plot or ax is not None:
+			if standalone_plot:
+				import matplotlib.pyplot as plt
+
+				fig,(ax,ax_rho) = plt.subplots(1,2,figsize=(11,5))
+			for i in np.unique(np.linspace(1,self.ns-2,min(10,self.ns-2),dtype=int)):
+				ax.plot(R[i,:,0],Z[i,:,0],color='0.7',linewidth=0.8)
+			ax.plot(R[-1,:,0],Z[-1,:,0],color='k',linewidth=2.5,label='LCFS')
+			path = np.vstack((launch,launch+chord_exit*direction))
+			ax.plot(path[:,0],path[:,1],color='tab:red',linewidth=1.5,label='Straight chord')
+			ax.plot(launch[0],launch[1],'o',color='tab:red',markersize=10,label='Start')
+			if target_distance <= chord_exit:
+				ax.plot(target[0],target[1],'x',color='tab:blue',label='Target')
+			ax.set(xlabel='R [m]',ylabel='Z [m]',
+				title=(fr'$\phi$ = {phi*180/np.pi:.2f}$^{{\circ}}$, '
+					fr'$\theta$ = {theta*180/np.pi:.2f}$^{{\circ}}$'))
+			ax.set_aspect('equal',adjustable='box')
+			if standalone_plot:
+				ax_rho.plot(rho_vs_chord.x,rho_vs_chord.y,color='tab:red',linewidth=1.5)
+				ax_rho.set(xlabel='Chord [m]',ylabel=r'$\rho$',title='Flux radius along chord',
+					xlim=(0,chord_exit),ylim=(0,1.05))
+				ax_rho.grid(True,alpha=0.3)
+				handles,labels = ax.get_legend_handles_labels()
+				fig.legend(handles,labels,loc='lower center',bbox_to_anchor=(0.5,0.01),ncol=4)
+				fig.tight_layout(rect=(0,0.1,1,1))
+				plt.show()
+			else:
+				ax.legend(loc='center left',bbox_to_anchor=(1.02,0.5))
+		return rho_vs_chord
+
 	def get_triangulation(self,phi,s_input=None,f_input=None):
 		"""This routine returns a matplotlib triangulation for all the flux surfaces
 		at cylindrical toroidal angle phi. The triangulation is computed using a poloidal
