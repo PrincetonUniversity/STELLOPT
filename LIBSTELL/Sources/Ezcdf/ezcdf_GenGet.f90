@@ -887,14 +887,19 @@ SUBROUTINE cdfr_1c(ncid,varnam,varval,ier)
   integer, optional, intent(out) :: ier
   ! Local
   integer                 :: varid,  status
-  integer, dimension(1)   :: dimlens,ldim
+  integer, dimension(1)   :: dimlens,ldim,st,cnt
   if (PRESENT (ier)) ier = 1
   ldim(1) = len(varval)
   call cdfgv(ncid,varnam,varid,dimlens,ldim,'c',status)
   if (status .ne. 0) return
   !
-  status = nf_get_var_text(ncid,varid,varval)
-  call handle_err(status,varnam,'cdfr_1c','nf_get_var_text')
+  ! Read at most len(varval) characters: a longer string in the file is
+  ! truncated, as cdfgv announces, instead of overrunning varval.
+  varval = ' '
+  st(1) = 1
+  cnt(1) = min(dimlens(1),ldim(1))
+  status = nf_get_vara_text(ncid,varid,st,cnt,varval)
+  call handle_err(status,varnam,'cdfr_1c','nf_get_vara_text')
   if (PRESENT (ier)) ier = status
 END SUBROUTINE cdfr_1c
  
