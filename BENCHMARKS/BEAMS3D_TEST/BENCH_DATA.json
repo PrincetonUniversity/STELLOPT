@@ -213,7 +213,8 @@
             2,
             2,
             2
-        ]
+        ],
+        "wall_energy_ratio": 1.0
     },
     "ORBITS_slow": {
         "vll0": [

@@ -50,6 +50,12 @@ if __name__=="__main__":
         data['turning'] = np.max(theta,axis=1).tolist()
     if run_name in ['ORBITS_loss']:
         data['end_state'] = b3d.end_state.tolist()
+        # Without collisions each lost particle deposits its launch energy.
+        v = b3d.wall_vertex[b3d.wall_faces]
+        area = 0.5*np.linalg.norm(np.cross(v[:,1]-v[:,0],v[:,2]-v[:,0]),axis=1)
+        energy = 0.5*b3d.mass*b3d.vll_lines[0,:]**2 + b3d.moment_lines[0,:]*b3d.B_lines[0,:]
+        lost = b3d.end_state == 2
+        data['wall_energy_ratio'] = np.sum(b3d.wall_load*area)/np.sum((b3d.Weight*energy)[lost])
     if run_name in ['ORBITS_slow']:
         data['vll0']=b3d.vll_lines[0,:].flatten().tolist()
         data['epower']=(b3d.epower_prof[0,:].flatten()*1.0E20).tolist() # factor to make values visible in output.
