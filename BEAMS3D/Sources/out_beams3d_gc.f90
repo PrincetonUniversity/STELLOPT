@@ -44,7 +44,7 @@ SUBROUTINE out_beams3d_gc(t, q)
     LOGICAL             :: lhit
     INTEGER             :: ier, d1, d2, d3, d4, d5, d1f
     DOUBLE PRECISION         :: x0,y0,z0,x1,y1,z1,xw,yw,zw, vperp
-    DOUBLE PRECISION    :: q2(4),qdot(4)
+    DOUBLE PRECISION    :: q2(3)
     ! For splines
     INTEGER :: i,j,k,l
     REAL*8 :: xparam, yparam, zparam !, hx, hy, hz, hxi, hyi, hzi
@@ -145,9 +145,7 @@ SUBROUTINE out_beams3d_gc(t, q)
              wall_shine(mybeam,l) = wall_shine(mybeam,l) + weight(myline)*0.5*mymass*q(4)*q(4)/get_wall_area(l)
           ELSE
              end_state(myline) = 2
-             CALL fgc_eom(t,q2,qdot)
-             qdot(4)=0
-             wall_load(mybeam,l) = wall_load(mybeam,l) + weight(myline)*0.5*mymass*(SUM(qdot*qdot)+vperp*vperp)/get_wall_area(l)
+             wall_load(mybeam,l) = wall_load(mybeam,l) + weight(myline)*0.5*mymass*(q(4)*q(4)+vperp*vperp)/get_wall_area(l)
           END IF
           IF (lhitonly) THEN
              R_lines(0,myline)      = SQRT(xlast*xlast+ylast*ylast)
