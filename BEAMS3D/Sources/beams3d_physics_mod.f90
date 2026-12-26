@@ -137,6 +137,7 @@ MODULE beams3d_physics_mod
          DOUBLE PRECISION, INTENT(in) :: ne_in, te_in, vbeta_in, Zeff_in
          DOUBLE PRECISION :: ne_cm, coulomb_loge, coulomb_logi
          coulomb_logi = COULOMB_LOG_NRL_COUNTERSTREAM(ne_in,te_in,vbeta_in,Zeff_in)
+         ne_cm = ne_in*1.0D-6
          coulomb_loge = log(1.09d11 * te_in/Zeff_in/sqrt(ne_cm))
          slow_par(1) = V_CRITICAL_WEILAND(te_in,coulomb_logi,coulomb_loge)
          slow_par(2) = TAU_SPITZER(mymass,ne_in,te_in,myZ,coulomb_loge)
