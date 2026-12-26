@@ -1377,7 +1377,7 @@
          xw   = x0 + tmin*dr(1)
          yw   = y0 + tmin*dr(2)
          zw   = z0 + tmin*dr(3)
-         ihit_array(ik_min) = ihit_array(ik_min) + 1
+         CALL add_wall_hit(1)
       END IF
       RETURN
       END SUBROUTINE collide_double
@@ -1387,8 +1387,31 @@
       ! uncount_wall_hit: Reduces ihit_array at last found hit location with one
       !-----------------------------------------------------------------------
          IMPLICIT NONE
-         ihit_array(ik_min) = ihit_array(ik_min) - 1
+         CALL add_wall_hit(-1)
       END SUBROUTINE
+
+      SUBROUTINE add_wall_hit(n)
+      !-----------------------------------------------------------------------
+      ! add_wall_hit: Adds n to ihit_array at last found hit location
+      !-----------------------------------------------------------------------
+#if defined(MPI_OPT)
+         USE mpi
+#endif
+         IMPLICIT NONE
+         INTEGER, INTENT(in) :: n
+         INTEGER :: ier
+         ! The processes of a node share ihit_array
+#if defined(MPI_OPT)
+         IF (shar_size > 1) CALL MPI_WIN_LOCK(MPI_LOCK_EXCLUSIVE, 0, 0, win_ihit, ier)
+#endif
+         ihit_array(ik_min) = ihit_array(ik_min) + n
+#if defined(MPI_OPT)
+         IF (shar_size > 1) THEN
+            CALL MPI_WIN_SYNC(win_ihit, ier)
+            CALL MPI_WIN_UNLOCK(0, win_ihit, ier)
+         END IF
+#endif
+      END SUBROUTINE add_wall_hit
 
       INTEGER FUNCTION get_wall_ik()
       !-----------------------------------------------------------------------

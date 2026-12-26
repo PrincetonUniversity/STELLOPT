@@ -21,7 +21,7 @@ SUBROUTINE out_beams3d_gc(t, q)
                              ndot_prof, partvmax, &
                              ns_prof1, ns_prof2, ns_prof3, ns_prof4, &
                              ns_prof5, mymass, mycharge, mybeam, end_state, &
-                             dist5d_prof, dist5d_fida, win_dist5d, nsh_prof4, &
+                             dist5d_prof, dist5d_fida, win_dist5d, win_dist5d_fida, nsh_prof4, &
                              h2_prof, h3_prof, h4_prof, h5_prof, my_end, &
                              r_h, p_h, z_h, e_h, pi_h, E_by_v, h1_prof
     USE beams3d_grid
@@ -99,9 +99,14 @@ SUBROUTINE out_beams3d_gc(t, q)
           d4 = MAX(MIN(1+nsh_prof4+FLOOR(h4_prof*q(4)), ns_prof4), 1) ! vll
           d5 = MAX(MIN(CEILING(vperp*h5_prof         ), ns_prof5), 1) ! Vperp
           xw = weight(myline)*dt
-          !CALL MPI_WIN_LOCK(MPI_LOCK_EXCLUSIVE,myworkid,0,win_dist5d,ier)
+#if defined(MPI_OPT)
+          CALL MPI_WIN_LOCK(MPI_LOCK_EXCLUSIVE,0,0,win_dist5d,ier)
+#endif
           dist5d_prof(mybeam,d1,d2,d3,d4,d5) = dist5d_prof(mybeam,d1,d2,d3,d4,d5) + xw
-          !CALL MPI_WIN_UNLOCK(myworkid,win_dist5d,ier)
+#if defined(MPI_OPT)
+          CALL MPI_WIN_SYNC(win_dist5d,ier)
+          CALL MPI_WIN_UNLOCK(0,win_dist5d,ier)
+#endif
           IF (lfidasim_cyl) THEN
              !x0 = MOD(q(2), phimax_fida)
              !IF (x0 < 0) x0 = x0 + phimax_fida
@@ -111,7 +116,14 @@ SUBROUTINE out_beams3d_gc(t, q)
             y0 = MAX((q(4)**2+vperp**2),1.0)
             d4 = MIN(MAX(CEILING((y0*E_by_v-emin_fida)*e_h),1),nenergy_fida)
             d5 = MIN(MAX(CEILING((q(4)/SQRT(y0)-pimin_fida)*pi_h),1),npitch_fida)
+#if defined(MPI_OPT)
+            CALL MPI_WIN_LOCK(MPI_LOCK_EXCLUSIVE,0,0,win_dist5d_fida,ier)
+#endif
             dist5d_fida(d1f,d3,d2,d4,d5) = dist5d_fida(d1f,d3,d2,d4,d5) + xw
+#if defined(MPI_OPT)
+            CALL MPI_WIN_SYNC(win_dist5d_fida,ier)
+            CALL MPI_WIN_UNLOCK(0,win_dist5d_fida,ier)
+#endif
           END IF
           IF (lcollision) CALL beams3d_physics_gc(t,q)
           IF (ltherm) THEN
@@ -142,12 +154,26 @@ SUBROUTINE out_beams3d_gc(t, q)
           t = my_end+dt
           l = get_wall_ik()
           IF (lneut) THEN
+#if defined(MPI_OPT)
+             CALL MPI_WIN_LOCK(MPI_LOCK_EXCLUSIVE,0,0,win_wall_shine,ier)
+#endif
              wall_shine(mybeam,l) = wall_shine(mybeam,l) + weight(myline)*0.5*mymass*q(4)*q(4)/get_wall_area(l)
+#if defined(MPI_OPT)
+             CALL MPI_WIN_SYNC(win_wall_shine,ier)
+             CALL MPI_WIN_UNLOCK(0,win_wall_shine,ier)
+#endif
           ELSE
              end_state(myline) = 2
              CALL fgc_eom(t,q2,qdot)
              qdot(4)=0
+#if defined(MPI_OPT)
+             CALL MPI_WIN_LOCK(MPI_LOCK_EXCLUSIVE,0,0,win_wall_load,ier)
+#endif
              wall_load(mybeam,l) = wall_load(mybeam,l) + weight(myline)*0.5*mymass*(SUM(qdot*qdot)+vperp*vperp)/get_wall_area(l)
+#if defined(MPI_OPT)
+             CALL MPI_WIN_SYNC(win_wall_load,ier)
+             CALL MPI_WIN_UNLOCK(0,win_wall_load,ier)
+#endif
           END IF
           IF (lhitonly) THEN
              R_lines(0,myline)      = SQRT(xlast*xlast+ylast*ylast)
