@@ -125,7 +125,6 @@
                           free_mpi_array2d_int, free_mpi_array2d_dbl
       END INTERFACE
 
-      PRIVATE :: LINE_BOX_INTERSECTION
       PRIVATE :: mpialloc_1d_int,mpialloc_1d_dbl,mpialloc_2d_int,mpialloc_2d_dbl
       PRIVATE :: free_mpi_array1d_int, free_mpi_array1d_dbl, free_mpi_array2d_int, free_mpi_array2d_dbl
       CONTAINS
@@ -1591,7 +1590,7 @@
          ! Whether or not shared memory is used
          LOGICAL :: shared, lcomm
          ! Integer for shared memory
-         INTEGER :: win_counter_arr, win_mask_face
+         INTEGER :: win_counter_arr
 
          ! Integer array that counters number of faces in each block 
          INTEGER, POINTER :: counter_arr(:)
@@ -1600,7 +1599,7 @@
          ! Block bounds
          DOUBLE PRECISION :: rmin(3), rmax(3)
          ! Masks if vertex in block or face already in block
-         LOGICAL, POINTER :: mask_face(:,:), mask(:)
+         LOGICAL, POINTER :: mask(:)
          ! Loop integers and counter
          INTEGER :: i, j, k, counter
 
@@ -1633,7 +1632,6 @@
          END IF
 
          counter_arr = 0
-         ALLOCATE(mask_face(nface,3), STAT=istat)
          ALLOCATE(mask(nface), STAT=istat)
 
          ! Helper for vertices per face
@@ -1657,35 +1655,14 @@
             !rmin = rmin - (rmax - rmin)*0.25
             !rmax = rmax + (rmax - rmin)*0.25
 
-            ! Check vertices in block
-            mask_face(:,:) = .FALSE.
-
-
-            !mask_face(:,1) = (A0(:,1) < rmax(1) .and. A0(:,1) >= rmin(1) &
-            !   .and. A0(:,2) < rmax(2) .and. A0(:,2) >= rmin(2) &
-            !   .and. A0(:,3) < rmax(3) .and. A0(:,3) >= rmin(3))
-            !mask_face(:,2) = (A1(:,1) < rmax(1) .and. A1(:,1) >= rmin(1) &
-            !   .and. A1(:,2) < rmax(2) .and. A1(:,2) >= rmin(2) &
-            !   .and. A1(:,3) < rmax(3) .and. A1(:,3) >= rmin(3))
-            !mask_face(:,3) = (A2(:,1) < rmax(1) .and. A2(:,1) >= rmin(1) &
-            !   .and. A2(:,2) < rmax(2) .and. A2(:,2) >= rmin(2) &
-            !   .and. A2(:,3) < rmax(3) .and. A2(:,3) >= rmin(3))
-
-            ! Could probably vectorize
+            ! Bounding boxes, not edges: a large face can fill a block that
+            ! none of its edges crosses.
             DO j = 1,nface
-               CALL LINE_BOX_INTERSECTION(A0(j,1),A0(j,2),A0(j,3), &
-                  A1(j,1),A1(j,2),A1(j,3),rmin(1),rmin(2),rmin(3),&
-                  rmax(1),rmax(2),rmax(3),mask_face(j,1))
-               CALL LINE_BOX_INTERSECTION(A1(j,1),A1(j,2),A1(j,3), &
-                  A2(j,1),A2(j,2),A2(j,3),rmin(1),rmin(2),rmin(3),&
-                  rmax(1),rmax(2),rmax(3),mask_face(j,2))
-               CALL LINE_BOX_INTERSECTION(A2(j,1),A2(j,2),A2(j,3), &
-                  A0(j,1),A0(j,2),A0(j,3),rmin(1),rmin(2),rmin(3),&
-                  rmax(1),rmax(2),rmax(3),mask_face(j,3))
+               mask(j) = ALL(MIN(A0(j,:),A1(j,:),A2(j,:)) <= rmax) .and. &
+                         ALL(MAX(A0(j,:),A1(j,:),A2(j,:)) >= rmin)
             END DO
 
             ! Count found faces
-            mask = ANY(mask_face,2)
             counter_arr(i) = COUNT(mask)
          END DO
 
@@ -1747,42 +1724,17 @@
             IF (i > wall%nblocks) EXIT
             ! Only add if actually faces in the block
             IF (counter_arr(i) > 0) THEN
-               mask_face = .FALSE.
                ! Define bounds block
                rmin = wall%blocks(i)%rmin - epsilon
                rmax = wall%blocks(i)%rmax + epsilon
 
-               ! Extend the domain to include the neighbors (SAL)
-               !rmin = rmin - (rmax - rmin)*0.25
-               !rmax = rmax + (rmax - rmin)*0.25
-      
-               ! Check which vertices are in block         
-               !mask_face(:,1) = (A0(:,1) < rmax(1) .and. A0(:,1) >= rmin(1) &
-               !   .and. A0(:,2) < rmax(2) .and. A0(:,2) >= rmin(2) &
-               !   .and. A0(:,3) < rmax(3) .and. A0(:,3) >= rmin(3))
-               !mask_face(:,2) = (A1(:,1) < rmax(1) .and. A1(:,1) >= rmin(1) &
-               !   .and. A1(:,2) < rmax(2) .and. A1(:,2) >= rmin(2) &
-               !   .and. A1(:,3) < rmax(3) .and. A1(:,3) >= rmin(3))
-               !mask_face(:,3) = (A2(:,1) < rmax(1) .and. A2(:,1) >= rmin(1) &
-               !   .and. A2(:,2) < rmax(2) .and. A2(:,2) >= rmin(2) &
-               !   .and. A2(:,3) < rmax(3) .and. A2(:,3) >= rmin(3))
-
-               ! Could probably vectorize
+               ! Bounding boxes, not edges: a large face can fill a block that
+               ! none of its edges crosses.
                DO j = 1,nface
-                  CALL LINE_BOX_INTERSECTION(A0(j,1),A0(j,2),A0(j,3), &
-                     A1(j,1),A1(j,2),A1(j,3),rmin(1),rmin(2),rmin(3),&
-                     rmax(1),rmax(2),rmax(3),mask_face(j,1))
-                  CALL LINE_BOX_INTERSECTION(A1(j,1),A1(j,2),A1(j,3), &
-                     A2(j,1),A2(j,2),A2(j,3),rmin(1),rmin(2),rmin(3),&
-                     rmax(1),rmax(2),rmax(3),mask_face(j,2))
-                  CALL LINE_BOX_INTERSECTION(A2(j,1),A2(j,2),A2(j,3), &
-                     A0(j,1),A0(j,2),A0(j,3),rmin(1),rmin(2),rmin(3),&
-                     rmax(1),rmax(2),rmax(3),mask_face(j,3))
+                  mask(j) = ALL(MIN(A0(j,:),A1(j,:),A2(j,:)) <= rmax) .and. &
+                            ALL(MAX(A0(j,:),A1(j,:),A2(j,:)) >= rmin)
                END DO
 
-               ! Mask
-               mask = ANY(mask_face,2)
-               
                ! Add faces to face list of wall block
                counter = 0
                DO j=1,nface
@@ -1801,7 +1753,7 @@
          IF (lcomm) CALL MPI_BARRIER(shar_comm,istat)
 #endif
          IF (shar_rank == 0 .and. ldebug) WRITE(6, *) 'Filling blocks: Starting cleanup fill blocks'
-         DEALLOCATE(mask_face, mask)
+         DEALLOCATE(mask)
          CALL free_mpi_array(win_counter_arr, counter_arr, shared)
          CALL free_mpi_array(win_A1, A1, shared)
          CALL free_mpi_array(win_A2, A2, shared)
@@ -1850,75 +1802,6 @@
    
          CLOSE(10)        
       END SUBROUTINE WRITE_WALL
-
-      SUBROUTINE LINE_BOX_INTERSECTION(x1i, y1i, z1i, x2i, y2i, z2i, xmin, ymin, zmin, xmax, ymax, zmax, intersects)
-      !-----------------------------------------------------------------------
-      ! LINE_BOX_INTERSECTION: Determines if line intersects a 3D box
-      !-----------------------------------------------------------------------
-      ! param[in]: x1,y1,z1,x2,y2,z2 Line Endpoints
-      ! param[in]: xmin,ymin,zmin,xmax,ymax,zmax Box bounds
-      ! param[out]: intersects Does Line Intersect
-      !----------------------------------------------------------------------- 
-      IMPLICIT NONE
-      DOUBLE PRECISION, INTENT(in) :: x1i, y1i, z1i, x2i, y2i, z2i, xmin, ymin, zmin, xmax, ymax, zmax
-      LOGICAL, INTENT(out) :: intersects
-      DOUBLE PRECISION :: tmin, tmax, x1, y1, z1, x2, y2, z2, dx, dy, dz, t1, t2
-      
-      intersects = .false.
-
-      ! Force x2 > x1
-      x1 = MIN(x1i,x2i)
-      y1 = MIN(y1i,y2i)
-      z1 = MIN(z1i,z2i)
-      x2 = MAX(x1i,x2i)
-      y2 = MAX(y1i,y2i)
-      z2 = MAX(z1i,z2i)
-
-      ! Helpers
-      dx = x2-x1
-      dy = y2-y1
-      dz = z2-z1
-      
-      ! IF statemnt for parallel lines
-      IF (dx == zero) THEN
-         dx = 1.0D20
-      ELSE
-         dx = one/dx
-      END IF
-      IF (dy == zero) THEN
-         dy = 1.0D20
-      ELSE
-         dy = one/dy
-      END IF
-      IF (dz == zero) THEN
-         dz = 1.0D20
-      ELSE
-         dz = one/dz
-      ENDIF
-
-      ! Calculate the minimum and maximum values of t for each axis
-      tmin = zero
-      tmax = 1.0D20
-      t1 = (xmin - x1) * dx
-      t2 = (xmax - x1) * dx
-      tmin = max(tmin, min(min(t1, t2), tmax))
-      tmax = min(tmax, max(max(t1, t2), tmin))
-      t1 = (ymin - y1) * dy
-      t2 = (ymax - y1) * dy
-      tmin = max(tmin, min(min(t1, t2), tmax))
-      tmax = min(tmax, max(max(t1, t2), tmin))
-      t1 = (zmin - z1) * dz
-      t2 = (zmax - z1) * dz
-      tmin = max(tmin, min(min(t1, t2), tmax))
-      tmax = min(tmax, max(max(t1, t2), tmin))
-
-      ! Check if there is an intersection
-
-      intersects = (tmin < tmax)
-
-      RETURN
-
-      END SUBROUTINE LINE_BOX_INTERSECTION
 
    
 
