@@ -95,6 +95,13 @@
          s1 = rho1*rho1
          s2 = rho2*rho2
 
+         ! Each sweep in rho starts anew. The last cells of the previous sweep
+         ! can lie outside the plasma, where the search ends far from here.
+         IF (i == 1) THEN
+            rt = -1
+            zt = 0
+         END IF
+
          ! Get first gridpoint
          CALL beams3d_suv2rzp(s1,u1,p1,rt(1),zt(1),pt(1))
 
@@ -114,7 +121,13 @@
                    abs( (rt(3) - rt(2)) *(zt(4) - zt(2)) - (rt(4) - rt(2)) *(zt(3) - zt(2)))
 
          dvol = area*sum(rt)
-         dist5d_prof(:,i,j,k,:,:) = dist5d_prof(:,i,j,k,:,:)/dvol
+         ! Where the flux coordinates cannot be inverted, outside the plasma,
+         ! the cell has no volume element; a division would write NaN and Inf.
+         IF (dvol > 0) THEN
+            dist5d_prof(:,i,j,k,:,:) = dist5d_prof(:,i,j,k,:,:)/dvol
+         ELSE
+            dist5d_prof(:,i,j,k,:,:) = 0
+         END IF
       END DO
 
       IF (myworkid == master) THEN
