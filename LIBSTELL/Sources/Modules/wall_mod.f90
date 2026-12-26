@@ -1305,10 +1305,12 @@
             ik = b%face(i)
             ! calculate whether or not this line segment ever hits the plane of the triangle
             alphal = FN(ik,1)*dr(1) + FN(ik,2)*dr(2) + FN(ik,3)*dr(3)
-            betal = FN(ik,1)*r0(1) + FN(ik,2)*r0(2) + FN(ik,3)*r0(3)
             ! tloc indicated when hit. If hit between r0 and r1, tloc between 0 and 1
             IF (alphal == zero) CYCLE
-            tloc = (d(ik)-betal)/alphal
+            ! Subtract positions before projection to retain grazing accuracy.
+            tloc = (FN(ik,1)*(A0(ik,1)-r0(1)) &
+                   +FN(ik,2)*(A0(ik,2)-r0(2)) &
+                   +FN(ik,3)*(A0(ik,3)-r0(3)))/alphal
             IF (tloc > one) CYCLE
             IF (tloc <= zero) CYCLE
             ! If the line segment hits the plane of the triangle
