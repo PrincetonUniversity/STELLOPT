@@ -1477,7 +1477,8 @@
    
          DO i=1,100000
             size = square_wall_size / i
-            IF (CEILING(wall_size(1)/size) * CEILING(wall_size(2)/size) * CEILING(wall_size(3)/size)> nblocks_desired) EXIT
+            ! A planar mesh still needs one block in its zero-extent direction.
+            IF (PRODUCT(MAX(1,CEILING(wall_size/size))) > nblocks_desired) EXIT
          END DO      
       END SUBROUTINE GET_BLOCK_SIZE
    
