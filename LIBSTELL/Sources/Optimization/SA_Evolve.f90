@@ -151,7 +151,7 @@ SUBROUTINE SA_Evolve(fcn, m, n, NP, XCmin, XCmax, x, fvec, &
          CLOSE(iunitx)
          ! Check for new minimum
          IF (ibest /= 1) THEN
-            x        = x_new(:,ibest)
+            x        = x_old(:,ibest)
             fvec     = fvec_old(:,ibest)
             fvecbest = cost_old(ibest)
             iflag = 0
