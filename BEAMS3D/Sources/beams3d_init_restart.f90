@@ -175,6 +175,7 @@
             start_dex = continue_index
             ldepo_old = .false.
             lfusion_old = .false.
+            s_fullorbit = SIGN(rho_fullorbit*rho_fullorbit,rho_fullorbit)
             WHERE(S_lines(1,:) >= s_fullorbit) lgc2fo_old = .FALSE.
          ELSEIF (lfusion_old) THEN
             WRITE(6,'(A)') '   Detected old fusion run! '
