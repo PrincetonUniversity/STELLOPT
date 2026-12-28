@@ -174,6 +174,11 @@
 #endif
       ENDIF
 
+#if !defined(_ANIMEC)
+      IF (lprint_flag) CALL radial_current_drift(bsupu, bsupv,
+     1                     bsubu(:,:,0), bsubv(:,:,0), gsqrt)
+#endif
+
       nznt1 = nzeta*ntheta2
       ALLOCATE (avforce(ns),aminfor(ns),amaxfor(ns))
       ALLOCATE (bdotk(ns,nznt), bsubuv(ns,nznt),
@@ -818,3 +823,81 @@ C                 lu (js,lz,lt ) =  lt
       DEALLOCATE (bdotk, bsubuv, bsubvu, pprime, stat=j)
 
       END SUBROUTINE jxbforce
+
+      SUBROUTINE radial_current_drift(bsupu, bsupv, bsubu, bsubv,
+     1                                gsqrt)
+!
+!     Radial drift of guiding centers by the radial current relative to
+!     the grad-B drift, root mean square over the volume.
+!     LAMBDA removes  mu0*sqrt(g)*Jsups = d(bsubv)/du - d(bsubu)/dv
+!     only in its own Fourier modes. bsubu, bsubv have to be those before
+!     the low-pass filter of jxbforce, which hides the rest.
+!
+      USE vmec_main
+      IMPLICIT NONE
+      REAL(rprec), DIMENSION(ns,nzeta,ntheta3), INTENT(in) ::
+     1   bsupu, bsupv, bsubu, bsubv, gsqrt
+      REAL(rprec), PARAMETER :: large = 0.01_dp
+      REAL(rprec), DIMENSION(nzeta,ntheta1) :: bu, bv, logb, sqg, f
+      REAL(rprec) :: du(ntheta1,ntheta1), dv(nzeta,nzeta)
+      REAL(rprec) :: current, gradb, ratio
+      INTEGER :: js, lz, lt, mz, mt
+
+      CALL derivative(ntheta1, du)
+      CALL derivative(nzeta, dv)
+      dv = nfp*dv
+      current = 0;  gradb = 0
+!     The first half-mesh surfaces depend on the extrapolation to the axis
+      DO js = 4, ns
+         DO lt = 1, ntheta1
+            DO lz = 1, nzeta
+               mt = lt;  mz = lz
+!              f(u,v) = f(-u,-v) without lasym
+               IF (lt .gt. ntheta3) THEN
+                  mt = ntheta1 + 2 - lt
+                  mz = MOD(nzeta + 1 - lz, nzeta) + 1
+               END IF
+               bu(lz,lt) = bsubu(js,mz,mt)
+               bv(lz,lt) = bsubv(js,mz,mt)
+               sqg(lz,lt) = ABS(gsqrt(js,mz,mt))
+               logb(lz,lt) = 0.5_dp*LOG(bsupu(js,mz,mt)*bu(lz,lt)
+     1                                + bsupv(js,mz,mt)*bv(lz,lt))
+            END DO
+         END DO
+         f = MATMUL(bv, TRANSPOSE(du)) - MATMUL(dv, bu)
+         current = current + SUM(f**2*EXP(-2*logb)/sqg)
+         f = bu*MATMUL(dv, logb) - bv*MATMUL(logb, TRANSPOSE(du))
+         gradb = gradb + SUM(f**2*EXP(-2*logb)/sqg)
+      END DO
+      IF (gradb .le. zero) RETURN
+      ratio = SQRT(current/gradb)
+
+      WRITE (nthreed, 10) 100*ratio
+   10 FORMAT(/,' RADIAL DRIFT BY THE RADIAL CURRENT / GRAD-B DRIFT = ',
+     1       f8.3,' %')
+      IF (ratio .le. large) RETURN
+      WRITE (nthreed, 20)
+   20 FORMAT(' LAMBDA LEAVES A RADIAL CURRENT, WHICH CAN CHANGE ORBITS',
+     1       ' AND PARTICLE LOSSES.',/,
+     2       ' MORE FOURIER MODES REDUCE IT.',/)
+
+      CONTAINS
+
+      SUBROUTINE derivative(n, d)
+!     Derivative of the trigonometric interpolant on n points in 2*pi
+      INTEGER, INTENT(in) :: n
+      REAL(rprec), INTENT(out) :: d(n,n)
+      REAL(rprec) :: x
+      INTEGER :: i, k
+      d = 0
+      DO k = 1, n
+         DO i = 1, n
+            IF (i .eq. k) CYCLE
+            x = (i - k)*twopi/(2*n)
+            d(i,k) = 0.5_dp*(-1)**(i - k)/SIN(x)
+            IF (MOD(n,2) .eq. 0) d(i,k) = d(i,k)*COS(x)
+         END DO
+      END DO
+      END SUBROUTINE derivative
+
+      END SUBROUTINE radial_current_drift
